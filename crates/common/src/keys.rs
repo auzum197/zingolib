@@ -10,8 +10,8 @@ use zcash_address::unified::{Container as _, Encoding as _, Fvk, Ufvk};
 use zcash_encoding::CompactSize;
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::keys::{
-    AddressGenerationError, DerivationError, Era, ReceiverRequirement, UnifiedAddressRequest,
-    UnifiedFullViewingKey, UnifiedSpendingKey,
+    AddressGenerationError, DerivationError, Era, OutgoingViewingKey, ReceiverRequirement,
+    UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey, UnifiedSpendingKey,
 };
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
 use zcash_transparent::address::TransparentAddress;
@@ -61,6 +61,12 @@ impl UnifiedAddressId {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct OutgoingKeys {
+    pub external: Vec<OutgoingViewingKey>,
+    pub internal: Vec<OutgoingViewingKey>,
+}
+
 /// In-memory store for wallet spending or viewing keys
 #[derive(Debug)]
 pub enum UnifiedKeyStore {
@@ -68,6 +74,8 @@ pub enum UnifiedKeyStore {
     Spend(Box<UnifiedSpendingKey>),
     /// Wallet with view capability
     View(Box<UnifiedFullViewingKey>),
+    Incoming(Box<UnifiedIncomingViewingKey>),
+    Outgoing(OutgoingKeys),
     /// Wallet with no keys
     Empty,
 }
@@ -120,6 +128,17 @@ impl UnifiedKeyStore {
         Ok(UnifiedKeyStore::View(Box::new(ufvk)))
     }
 
+    pub fn new_from_uivk(chain_type: ChainType, uivk_encoded: &str) -> Result<Self, KeyError> {
+        let uivk = UnifiedIncomingViewingKey::decode(&chain_type, uivk_encoded)
+            .map_err(|_| KeyError::KeyDecodingError)?;
+
+        Ok(UnifiedKeyStore::Incoming(Box::new(uivk)))
+    }
+
+    pub fn new_from_ovk(_ovk_encoded: &str) -> Result<Self, KeyError> {
+        todo!()
+    }
+
     /// Returns true if [`UnifiedKeyStore`] is of `Spend` variant
     #[must_use]
     pub fn is_spending_key(&self) -> bool {
@@ -147,7 +166,16 @@ impl UnifiedKeyStore {
                     None
                 }
             }
-            UnifiedKeyStore::Empty => None,
+            UnifiedKeyStore::Incoming(uivk) => {
+                if uivk.has_orchard() {
+                    Some(ReceiverSelection::orchard_only())
+                } else if uivk.has_sapling() {
+                    Some(ReceiverSelection::sapling_only())
+                } else {
+                    None
+                }
+            }
+            UnifiedKeyStore::Outgoing(_) | UnifiedKeyStore::Empty => None,
         }
     }
 
@@ -159,7 +187,7 @@ impl UnifiedKeyStore {
         unified_address_index: u32,
         receivers: ReceiverSelection,
     ) -> Result<UnifiedAddress, KeyError> {
-        let unified_address = UnifiedFullViewingKey::try_from(self)?.address(
+        let unified_address = UnifiedIncomingViewingKey::try_from(self)?.address(
             DiversifierIndex::from(unified_address_index),
             receivers.try_into()?,
         )?;
@@ -177,7 +205,7 @@ impl UnifiedKeyStore {
         from: u32,
         receivers: ReceiverSelection,
     ) -> Result<(u32, UnifiedAddress), KeyError> {
-        let (unified_address, diversifier_index) = UnifiedFullViewingKey::try_from(self)?
+        let (unified_address, diversifier_index) = UnifiedIncomingViewingKey::try_from(self)?
             .find_address(DiversifierIndex::from(from), receivers.try_into()?)?;
         let unified_address_index = u32::try_from(diversifier_index)
             .map_err(|_| AddressGenerationError::DiversifierSpaceExhausted)?;
@@ -244,6 +272,7 @@ impl ReadableWriteable<ChainType, ChainType> for UnifiedKeyStore {
                 writer.write_u8(KEY_TYPE_VIEW)?;
                 ufvk.write(&mut writer, input)
             }
+            UnifiedKeyStore::Incoming(_) | UnifiedKeyStore::Outgoing(_) => todo!(),
             UnifiedKeyStore::Empty => writer.write_u8(KEY_TYPE_EMPTY),
         }
     }
@@ -404,7 +433,19 @@ impl TryFrom<&UnifiedKeyStore> for UnifiedFullViewingKey {
         match unified_key_store {
             UnifiedKeyStore::Spend(usk) => Ok(usk.to_unified_full_viewing_key()),
             UnifiedKeyStore::View(ufvk) => Ok(*ufvk.clone()),
-            UnifiedKeyStore::Empty => Err(KeyError::NoViewCapability),
+            UnifiedKeyStore::Incoming(_)
+            | UnifiedKeyStore::Outgoing(_)
+            | UnifiedKeyStore::Empty => Err(KeyError::NoViewCapability),
+        }
+    }
+}
+impl TryFrom<&UnifiedKeyStore> for UnifiedIncomingViewingKey {
+    type Error = KeyError;
+    fn try_from(unified_key_store: &UnifiedKeyStore) -> Result<Self, Self::Error> {
+        match unified_key_store {
+            UnifiedKeyStore::Incoming(uivk) => Ok(*uivk.clone()),
+            _ => UnifiedFullViewingKey::try_from(unified_key_store)
+                .map(|ufvk| ufvk.to_unified_incoming_viewing_key()),
         }
     }
 }

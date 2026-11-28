@@ -11,7 +11,7 @@ use sapling_crypto::{
     self as sapling, NullifierDerivingKey,
     note_encryption::{PreparedIncomingViewingKey, SaplingDomain},
 };
-use zcash_keys::keys::{OutgoingViewingKey, UnifiedFullViewingKey, UnifiedIncomingViewingKey};
+use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedIncomingViewingKey};
 use zcash_note_encryption::Domain;
 use zip32::Scope;
 
@@ -20,7 +20,9 @@ pub mod transparent;
 use crate::engine::KeyIdOps as _;
 
 pub(crate) use ekdromos_common::engine::encode_orchard_receiver;
-pub use ekdromos_common::keys::{AddressIndex, KeyId, decode_address, decode_unified_address};
+pub use ekdromos_common::keys::{
+    AddressIndex, KeyId, OutgoingKeys, decode_address, decode_unified_address,
+};
 
 /// A key that can be used to perform trial decryption and nullifier
 /// computation for a `CompactSaplingOutput` or `CompactOrchardAction`.
@@ -66,12 +68,6 @@ pub enum ViewingKey {
     Full(UnifiedFullViewingKey),
     Incoming(UnifiedIncomingViewingKey),
     Outgoing(OutgoingKeys),
-}
-
-#[derive(Debug, Clone)]
-pub struct OutgoingKeys {
-    pub external: Vec<OutgoingViewingKey>,
-    pub internal: Vec<OutgoingViewingKey>,
 }
 
 impl ViewingKey {

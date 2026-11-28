@@ -15,7 +15,11 @@ use zcash_keys::{address::UnifiedAddress, keys::UnifiedFullViewingKey};
 use zcash_protocol::consensus::BlockHeight;
 use zip32::{AccountId, DiversifierIndex};
 
-use super::{LightWallet, error::WalletError, keys::unified::UnifiedAddressId};
+use super::{
+    LightWallet,
+    error::WalletError,
+    keys::unified::{UnifiedAddressId, UnifiedKeyStore},
+};
 
 impl SyncWallet for LightWallet {
     type Error = WalletError;
@@ -36,10 +40,12 @@ impl SyncWallet for LightWallet {
         self.unified_key_store
             .iter()
             .map(|(account_id, key)| {
-                Ok((
-                    *account_id,
-                    ViewingKey::Full(UnifiedFullViewingKey::try_from(key)?),
-                ))
+                let viewing_key = match key {
+                    UnifiedKeyStore::Incoming(uivk) => ViewingKey::Incoming(*uivk.clone()),
+                    UnifiedKeyStore::Outgoing(ovks) => ViewingKey::Outgoing(ovks.clone()),
+                    _ => ViewingKey::Full(UnifiedFullViewingKey::try_from(key)?),
+                };
+                Ok((*account_id, viewing_key))
             })
             .collect()
     }

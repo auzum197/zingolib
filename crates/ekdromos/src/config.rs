@@ -52,6 +52,16 @@ pub enum WalletConfig {
         birthday: Birthday,
         wallet_settings: WalletSettings,
     },
+    Uivk {
+        uivk: String,
+        birthday: Birthday,
+        wallet_settings: WalletSettings,
+    },
+    Ovk {
+        ovk: String,
+        birthday: Birthday,
+        wallet_settings: WalletSettings,
+    },
     /// Generate a wallet from a unified spending key.
     // TODO: take concrete USK type
     Usk {
@@ -80,6 +90,8 @@ impl WalletConfig {
             WalletConfig::NewSeed { birthday, .. }
             | WalletConfig::MnemonicPhrase { birthday, .. }
             | WalletConfig::Ufvk { birthday, .. }
+            | WalletConfig::Uivk { birthday, .. }
+            | WalletConfig::Ovk { birthday, .. }
             | WalletConfig::Usk { birthday, .. } => birthday,
         }
     }
@@ -137,6 +149,40 @@ impl WalletConfig {
                     zip32::AccountId::ZERO,
                     UnifiedKeyStore::new_from_ufvk(chain_type, ufvk)?,
                 );
+                Ok(WalletBase {
+                    unified_key_store,
+                    mnemonic: None,
+                    birthday: birthday.height(chain_type)?,
+                    wallet_settings,
+                    encryption: None,
+                })
+            }
+            WalletConfig::Uivk {
+                uivk,
+                birthday,
+                wallet_settings,
+            } => {
+                let mut unified_key_store = BTreeMap::new();
+                unified_key_store.insert(
+                    zip32::AccountId::ZERO,
+                    UnifiedKeyStore::new_from_uivk(chain_type, &uivk)?,
+                );
+                Ok(WalletBase {
+                    unified_key_store,
+                    mnemonic: None,
+                    birthday: birthday.height(chain_type)?,
+                    wallet_settings,
+                    encryption: None,
+                })
+            }
+            WalletConfig::Ovk {
+                ovk,
+                birthday,
+                wallet_settings,
+            } => {
+                let mut unified_key_store = BTreeMap::new();
+                unified_key_store
+                    .insert(zip32::AccountId::ZERO, UnifiedKeyStore::new_from_ovk(&ovk)?);
                 Ok(WalletBase {
                     unified_key_store,
                     mnemonic: None,

@@ -310,7 +310,19 @@ impl LightWallet {
                     }
                 }
             },
-            UnifiedKeyStore::Empty => return Err(KeyError::NoViewCapability.into()),
+            UnifiedKeyStore::Incoming(uivk) => {
+                let viewable = match Op::POOL_TYPE {
+                    PoolType::Transparent => uivk.transparent().is_some(),
+                    PoolType::SAPLING => uivk.sapling().is_some(),
+                    PoolType::ORCHARD | PoolType::IRONWOOD => uivk.orchard().is_some(),
+                };
+                if !viewable {
+                    return Err(KeyError::NoViewCapability.into());
+                }
+            }
+            UnifiedKeyStore::Outgoing(_) | UnifiedKeyStore::Empty => {
+                return Err(KeyError::NoViewCapability.into());
+            }
         }
 
         Ok(utils::conversion::zatoshis_from_u64(
@@ -377,7 +389,19 @@ impl LightWallet {
                     }
                 }
             },
-            UnifiedKeyStore::Empty => return Err(KeyError::NoViewCapability.into()),
+            UnifiedKeyStore::Incoming(uivk) => {
+                let viewable = match Op::POOL_TYPE {
+                    PoolType::Transparent => uivk.transparent().is_some(),
+                    PoolType::SAPLING => uivk.sapling().is_some(),
+                    PoolType::ORCHARD | PoolType::IRONWOOD => uivk.orchard().is_some(),
+                };
+                if !viewable {
+                    return Err(KeyError::NoViewCapability.into());
+                }
+            }
+            UnifiedKeyStore::Outgoing(_) | UnifiedKeyStore::Empty => {
+                return Err(KeyError::NoViewCapability.into());
+            }
         }
 
         Ok(utils::conversion::zatoshis_from_u64(
