@@ -21,7 +21,7 @@ async fn reload_wallet_from_file() {
         chain_type,
         indexer_uri.clone(),
         WalletConfig::MnemonicPhrase {
-            mnemonic_phrase: CHIMNEY_BETTER_SEED.to_string(),
+            mnemonic: Mnemonic::from_phrase(CHIMNEY_BETTER_SEED).unwrap(),
             no_of_accounts: 1.try_into().unwrap(),
             birthday: Birthday::Height(2_000_000),
             wallet_settings: default_test_wallet_settings(),
@@ -76,7 +76,7 @@ async fn reload_wallet_from_file() {
     let ufvk = usk.to_unified_full_viewing_key();
     let ufvk_string = ufvk.encode(&chain_type);
     let wallet_config = WalletConfig::Ufvk {
-        ufvk: ufvk_string.clone(),
+        ufvk,
         birthday: Birthday::Height(loaded_client.birthday()),
         wallet_settings: loaded_wallet.wallet_settings.clone(),
     };
@@ -103,7 +103,7 @@ fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
 /// a wrong or absent one.
 #[test]
 fn encrypted_wallet_round_trip_and_backward_compat() {
-    use crate::config::{Birthday, ChainType, WalletConfig};
+    use crate::config::{Birthday, ChainType, Mnemonic, WalletConfig};
     use crate::testutils::default_test_wallet_settings;
     use crate::wallet::encryption::is_encrypted;
     use std::num::NonZeroU32;
@@ -117,7 +117,7 @@ fn encrypted_wallet_round_trip_and_backward_compat() {
     let mut wallet = LightWallet::new(
         network,
         WalletConfig::MnemonicPhrase {
-            mnemonic_phrase: seed.to_string(),
+            mnemonic: Mnemonic::from_phrase(seed).unwrap(),
             no_of_accounts: NonZeroU32::MIN,
             birthday: Birthday::Height(2_800_000),
             wallet_settings: default_test_wallet_settings(),
@@ -167,7 +167,7 @@ fn encrypted_wallet_round_trip_and_backward_compat() {
 /// the header, and the encrypted bytes round-trip (rejecting a wrong passphrase).
 #[test]
 fn construction_encryption_records_custom_memory_and_round_trips() {
-    use crate::config::{Birthday, ChainType, WalletConfig};
+    use crate::config::{Birthday, ChainType, Mnemonic, WalletConfig};
     use crate::testutils::default_test_wallet_settings;
     use crate::wallet::encryption::{Argon2Params, EncryptionConfig, is_encrypted};
     use std::num::NonZeroU32;
@@ -181,7 +181,7 @@ fn construction_encryption_records_custom_memory_and_round_trips() {
     let mut wallet = LightWallet::new(
         network,
         WalletConfig::MnemonicPhrase {
-            mnemonic_phrase: seed.to_string(),
+            mnemonic: Mnemonic::from_phrase(seed).unwrap(),
             no_of_accounts: NonZeroU32::MIN,
             birthday: Birthday::Height(2_800_000),
             wallet_settings: default_test_wallet_settings(),
@@ -225,7 +225,7 @@ fn sapling_receivers_without_an_address_move_up_on_load() {
     let wallet = LightWallet::new(
         chain_type,
         WalletConfig::MnemonicPhrase {
-            mnemonic_phrase: CHIMNEY_BETTER_SEED.to_string(),
+            mnemonic: Mnemonic::from_phrase(CHIMNEY_BETTER_SEED).unwrap(),
             no_of_accounts: 1.try_into().unwrap(),
             birthday: Birthday::Height(2_000_000),
             wallet_settings: default_test_wallet_settings(),

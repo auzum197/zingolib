@@ -135,10 +135,6 @@ impl UnifiedKeyStore {
         Ok(UnifiedKeyStore::Incoming(Box::new(uivk)))
     }
 
-    pub fn new_from_ovk(_ovk_encoded: &str) -> Result<Self, KeyError> {
-        todo!()
-    }
-
     /// Returns true if [`UnifiedKeyStore`] is of `Spend` variant
     #[must_use]
     pub fn is_spending_key(&self) -> bool {

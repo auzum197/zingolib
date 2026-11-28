@@ -21,7 +21,7 @@ use zcash_keys::keys::{Era, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::value::Zatoshis;
 use zip32::AccountId;
 
-use ekdromos::config::{Birthday, WalletConfig};
+use ekdromos::config::{Birthday, Mnemonic, WalletConfig};
 use ekdromos::config::{LocalNetwork, REGTEST_NETWORK};
 use ekdromos::lightclient::LightClient;
 use ekdromos::lightclient::store::{FileStore, WalletStore as _};
@@ -73,7 +73,7 @@ async fn launch() -> MockNet {
 
 fn from_seed(accounts: u32, wallet_settings: WalletSettings) -> WalletConfig {
     WalletConfig::MnemonicPhrase {
-        mnemonic_phrase: SEED.to_string(),
+        mnemonic: Mnemonic::from_phrase(SEED).unwrap(),
         no_of_accounts: NonZeroU32::new(accounts).expect("at least one account"),
         birthday: Birthday::Height(1),
         wallet_settings,

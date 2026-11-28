@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     use crate::testutils::vectors::seeds;
     use crate::{
-        config::{Birthday, ChainType, WalletConfig},
+        config::{Birthday, ChainType, Mnemonic, WalletConfig},
         testutils::default_test_wallet_settings,
         wallet::LightWallet,
     };
@@ -211,7 +211,7 @@ mod tests {
         LightWallet::new(
             ChainType::Mainnet,
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: seeds::HOSPITAL_MUSEUM_SEED.to_string(),
+                mnemonic: Mnemonic::from_phrase(seeds::HOSPITAL_MUSEUM_SEED).unwrap(),
                 no_of_accounts: 1.try_into().unwrap(),
                 birthday: Birthday::Height(419200),
                 wallet_settings: default_test_wallet_settings(),

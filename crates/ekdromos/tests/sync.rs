@@ -1,6 +1,6 @@
 use std::{num::NonZeroU32, time::Duration};
 
-use ekdromos::config::{Birthday, ChainType, WalletConfig};
+use ekdromos::config::{Birthday, ChainType, Mnemonic, WalletConfig};
 use ekdromos::data::PollReport;
 use ekdromos::lightclient::DEFAULT_REQUEST_TIMEOUT;
 use ekdromos::lightclient::{Encryption, store::FileStore};
@@ -109,7 +109,7 @@ async fn add_subtree_roots() {
         ChainType::Mainnet,
         uri,
         WalletConfig::MnemonicPhrase {
-            mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+            mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
             no_of_accounts: NonZeroU32::try_from(1).expect("hard-coded integer"),
             birthday: Birthday::Height(2_000_000),
             wallet_settings: default_test_wallet_settings(),

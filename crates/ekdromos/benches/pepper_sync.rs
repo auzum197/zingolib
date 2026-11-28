@@ -31,7 +31,7 @@ use chain_router::{
     AllowedIdentifiers, BoxFuture, Connection, Connector, Integrity, Quorum, RequestEvent,
     TransportInfo, TxidRule,
 };
-use ekdromos::config::{Birthday, WalletConfig};
+use ekdromos::config::{Birthday, Mnemonic, WalletConfig};
 use ekdromos::data::PollReport;
 use ekdromos::lightclient::store::MemoryStore;
 use ekdromos::lightclient::{Encryption, LightClient};
@@ -461,7 +461,7 @@ async fn client(net: &MockNet, variant: &Variant) -> (LightClient, Traffic) {
         ..SyncConfig::default()
     };
     let wallet_config = WalletConfig::MnemonicPhrase {
-        mnemonic_phrase: WALLET_SEED.to_string(),
+        mnemonic: Mnemonic::from_phrase(WALLET_SEED).unwrap(),
         no_of_accounts: 1.try_into().expect("one is not zero"),
         birthday: Birthday::Height(1),
         wallet_settings,

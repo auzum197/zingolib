@@ -28,7 +28,8 @@ use pepper_sync::sync::ScanPriority;
 use tokio::sync::broadcast::error::RecvError;
 
 use ekdromos::config::{
-    Birthday, ChainType, DEFAULT_INDEXER_URI, DEFAULT_INDEXER_URI_TESTNET, WalletConfig,
+    Birthday, ChainType, DEFAULT_INDEXER_URI, DEFAULT_INDEXER_URI_TESTNET, UnifiedFullViewingKey,
+    WalletConfig,
 };
 use ekdromos::data::PollReport;
 use ekdromos::lightclient::store::MemoryStore;
@@ -44,7 +45,7 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 const BATCH_INDENT: &str = "  ";
 
 struct Args {
-    ufvk: String,
+    ufvk: UnifiedFullViewingKey,
     birthday: u32,
     server: http::Uri,
     chain: ChainType,
@@ -87,7 +88,7 @@ fn parse_args() -> Result<Args, String> {
     };
 
     Ok(Args {
-        ufvk,
+        ufvk: UnifiedFullViewingKey::decode(&chain, &ufvk)?,
         birthday,
         server,
         chain,

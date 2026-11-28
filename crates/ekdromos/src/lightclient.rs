@@ -504,7 +504,7 @@ mod tests {
     use crate::config::REGTEST_NETWORK;
     use crate::testutils::vectors::seeds::CHIMNEY_BETTER_SEED;
     use crate::{
-        config::{Birthday, ChainType, DEFAULT_INDEXER_URI, WalletConfig},
+        config::{Birthday, ChainType, DEFAULT_INDEXER_URI, Mnemonic, WalletConfig},
         lightclient::{
             Encryption, LightClient, Unlock,
             error::{CreateError, OpenError},
@@ -541,7 +541,7 @@ mod tests {
             ChainType::Regtest(REGTEST_NETWORK),
             DEFAULT_INDEXER_URI.parse().unwrap(),
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: CHIMNEY_BETTER_SEED.to_string(),
+                mnemonic: Mnemonic::from_phrase(CHIMNEY_BETTER_SEED).unwrap(),
                 no_of_accounts: 1.try_into().unwrap(),
                 birthday: Birthday::Height(1),
                 wallet_settings: default_test_wallet_settings(),
@@ -572,7 +572,7 @@ mod tests {
                 chain_type,
                 indexer_uri.clone(),
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: CHIMNEY_BETTER_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(CHIMNEY_BETTER_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),

@@ -16,7 +16,7 @@ use crate::testutils::vectors::{
 use tempfile::TempDir;
 use zcash_protocol::PoolType;
 
-use crate::config::{Birthday, ChainType, WalletConfig};
+use crate::config::{Birthday, ChainType, Mnemonic, WalletConfig};
 use crate::get_base_address_macro;
 use crate::lightclient::error::LightClientError;
 use crate::lightclient::store::FileStore;
@@ -85,7 +85,7 @@ impl ClientBuilder {
     ) -> LightClient {
         self.build_client(
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: seeds::ABANDON_ART_SEED.to_string(),
+                mnemonic: Mnemonic::from_phrase(seeds::ABANDON_ART_SEED).unwrap(),
                 no_of_accounts: 1.try_into().unwrap(),
                 birthday: Birthday::Height(1),
                 wallet_settings: default_test_wallet_settings(),
@@ -338,7 +338,7 @@ pub async fn generate_n_blocks_return_new_height(local_net: &MockNet, n: u32) ->
 
 fn hospital_museum_config() -> WalletConfig {
     WalletConfig::MnemonicPhrase {
-        mnemonic_phrase: seeds::HOSPITAL_MUSEUM_SEED.to_string(),
+        mnemonic: Mnemonic::from_phrase(seeds::HOSPITAL_MUSEUM_SEED).unwrap(),
         no_of_accounts: 1.try_into().unwrap(),
         birthday: Birthday::Height(1),
         wallet_settings: default_test_wallet_settings(),

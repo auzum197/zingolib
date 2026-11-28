@@ -37,7 +37,7 @@ use zcash_protocol::consensus::Parameters as _;
 use zcash_protocol::memo::Memo;
 use zcash_protocol::value::Zatoshis;
 
-use crate::config::{Birthday, ChainType, WalletConfig};
+use crate::config::{Birthday, ChainType, Mnemonic, WalletConfig};
 use crate::mocks::SaplingCryptoNoteBuilder;
 use crate::mocks::nullifier::{OrchardNullifierBuilder, SaplingNullifierBuilder};
 use crate::mocks::orchard_note::OrchardCryptoNoteBuilder;
@@ -125,7 +125,7 @@ impl SyntheticWalletBuilder {
         let mut wallet = LightWallet::new(
             ChainType::Regtest(self.activation_heights),
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: self.mnemonic.clone(),
+                mnemonic: Mnemonic::from_phrase(self.mnemonic.as_str()).unwrap(),
                 no_of_accounts: 1.try_into().expect("hard-coded non-zero"),
                 birthday: Birthday::Height(1),
                 wallet_settings: default_test_wallet_settings(),
