@@ -13,7 +13,6 @@ use futures::TryStreamExt as _;
 use incrementalmerkletree::{Marking, Retention};
 use orchard::tree::MerkleHashOrchard;
 use shardtree::store::ShardStore;
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::ShieldedPool;
 use zcash_protocol::consensus::{self, BlockHeight};
@@ -29,6 +28,7 @@ use crate::error::{
     SyncStatusError,
 };
 use crate::events::{CommitTiming, ScanTiming, SyncEmitter, SyncEvent, emit_tip_if_advanced};
+use crate::keys::ViewingKey;
 use crate::keys::transparent::TransparentAddressId;
 use crate::scan::ScanResults;
 use crate::scan::decoys::Blocks;
@@ -247,8 +247,8 @@ where
     let last_known_chain_height =
         checked_wallet_height(&mut *wallet_guard, chain_height, consensus_parameters)?;
 
-    let ufvks = wallet_guard
-        .get_unified_full_viewing_keys()
+    let viewing_keys = wallet_guard
+        .get_viewing_keys()
         .map_err(SyncError::WalletError)?;
 
     #[cfg(not(feature = "darkside_test"))]
@@ -256,7 +256,7 @@ where
         consensus_parameters,
         &mut *wallet_guard,
         fetch_request_sender.clone(),
-        &ufvks,
+        &viewing_keys,
         last_known_chain_height,
         chain_height,
         config.transparent_address_discovery,
@@ -343,7 +343,7 @@ where
         consensus_parameters.clone(),
         scan_results_sender,
         fetch_request_sender.clone(),
-        ufvks.clone(),
+        viewing_keys.clone(),
         events.clone(),
     );
     scanner.set_scan_plan(initial_scan_plan);
@@ -369,7 +369,7 @@ where
                     consensus_parameters,
                     &mut *wallet_guard,
                     fetch_request_sender.clone(),
-                    &ufvks,
+                    &viewing_keys,
                     scan_range,
                     scan_results,
                     last_known_chain_height,
@@ -388,7 +388,7 @@ where
             Some(raw_transaction) = mempool_transaction_receiver.recv() => {
                 scan_mempool_transaction(
                     consensus_parameters,
-                    &ufvks,
+                    &viewing_keys,
                     &wallet,
                     &events,
                     raw_transaction,
@@ -463,7 +463,7 @@ where
     while let Some(raw_transaction) = mempool_transaction_receiver.recv().await {
         scan_mempool_transaction(
             consensus_parameters,
-            &ufvks,
+            &viewing_keys,
             &wallet,
             &events,
             raw_transaction,
@@ -665,7 +665,7 @@ where
 /// Panics if `status` is of `Confirmed` variant.
 pub fn scan_pending_transaction<W>(
     consensus_parameters: &impl consensus::Parameters,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     wallet: &mut W,
     transaction: Transaction,
     status: ConfirmationStatus,
@@ -688,7 +688,7 @@ where
         .collect();
     let pending_transaction = scan_transaction(
         consensus_parameters,
-        ufvks,
+        viewing_keys,
         transaction.txid(),
         transaction,
         status,
@@ -861,7 +861,7 @@ async fn process_scan_results<W>(
     consensus_parameters: &impl consensus::Parameters,
     wallet: &mut W,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     scan_range: ScanRange,
     scan_results: Result<ScanResults, ScanError>,
     previous_chain_height: BlockHeight,
@@ -993,7 +993,7 @@ where
                     consensus_parameters,
                     wallet,
                     fetch_request_sender.clone(),
-                    ufvks,
+                    viewing_keys,
                     &scanned_blocks,
                     Some(&mut nullifiers),
                 )
@@ -1105,7 +1105,7 @@ where
                     consensus_parameters,
                     wallet,
                     fetch_request_sender.clone(),
-                    ufvks,
+                    viewing_keys,
                     &scan_range,
                     chain_height,
                     if map_nullifiers {
@@ -1140,7 +1140,7 @@ where
                     consensus_parameters,
                     wallet,
                     fetch_request_sender,
-                    ufvks,
+                    viewing_keys,
                     &scanned_blocks,
                     if map_nullifiers {
                         None
@@ -1240,7 +1240,7 @@ where
 /// Scans a mempool transaction under the wallet lock and announces a discovery once the lock is released.
 async fn scan_mempool_transaction<P, W>(
     consensus_parameters: &P,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     wallet: &RwLock<W>,
     events: &SyncEmitter,
     raw_transaction: RawTransaction,
@@ -1252,7 +1252,7 @@ where
     let mut wallet_guard = wallet.write().await;
     let discovered = process_mempool_transaction(
         consensus_parameters,
-        ufvks,
+        viewing_keys,
         &mut *wallet_guard,
         raw_transaction,
     )
@@ -1272,7 +1272,7 @@ where
 /// if the transaction is not relevant to the wallet.
 async fn process_mempool_transaction<W>(
     consensus_parameters: &impl consensus::Parameters,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     wallet: &mut W,
     raw_transaction: RawTransaction,
 ) -> Result<Option<SyncEvent>, SyncError<W::Error>>
@@ -1320,7 +1320,7 @@ where
 
     scan_pending_transaction(
         consensus_parameters,
-        ufvks,
+        viewing_keys,
         wallet,
         transaction,
         status,
@@ -1432,7 +1432,7 @@ async fn update_wallet_data<W>(
     consensus_parameters: &impl consensus::Parameters,
     wallet: &mut W,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     scan_range: &ScanRange,
     chain_height: BlockHeight,
     nullifiers: Option<&mut NullifierMap>,
@@ -1499,7 +1499,8 @@ where
         }
     }
     for transaction in transactions.values() {
-        discover_unified_addresses(wallet, ufvks, transaction).map_err(SyncError::WalletError)?;
+        discover_unified_addresses(wallet, viewing_keys, transaction)
+            .map_err(SyncError::WalletError)?;
     }
 
     wallet
@@ -1531,7 +1532,7 @@ where
 
 fn discover_unified_addresses<W>(
     wallet: &mut W,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     transaction: &WalletTransaction,
 ) -> Result<(), W::Error>
 where
@@ -1542,12 +1543,11 @@ where
         .iter()
         .filter(|&note| note.key_id().scope == zip32::Scope::External)
     {
-        let ivk = ufvks
+        let ivk = viewing_keys
             .get(&note.key_id().account_id())
-            .expect("ufvk must exist to decrypt this note")
-            .orchard()
-            .expect("fvk must exist to decrypt this note")
-            .to_ivk(zip32::Scope::External);
+            .expect("viewing key must exist to decrypt this note")
+            .orchard_external_ivk()
+            .expect("ivk must exist to decrypt this note");
 
         wallet.add_orchard_address(
             note.key_id().account_id(),
@@ -1562,12 +1562,11 @@ where
         .iter()
         .filter(|&note| note.key_id().scope == zip32::Scope::External)
     {
-        let ivk = ufvks
+        let ivk = viewing_keys
             .get(&note.key_id().account_id())
-            .expect("ufvk must exist to decrypt this note")
-            .orchard()
-            .expect("fvk must exist to decrypt this note")
-            .to_ivk(zip32::Scope::External);
+            .expect("viewing key must exist to decrypt this note")
+            .orchard_external_ivk()
+            .expect("ivk must exist to decrypt this note");
 
         wallet.add_orchard_address(
             note.key_id().account_id(),
@@ -1581,12 +1580,11 @@ where
         .iter()
         .filter(|&note| note.key_id().scope == zip32::Scope::External)
     {
-        let ivk = ufvks
+        let ivk = viewing_keys
             .get(&note.key_id().account_id())
-            .expect("ufvk must exist to decrypt this note")
-            .sapling()
-            .expect("fvk must exist to decrypt this note")
-            .to_external_ivk();
+            .expect("viewing key must exist to decrypt this note")
+            .sapling_external_ivk()
+            .expect("ivk must exist to decrypt this note");
 
         wallet.add_sapling_address(
             note.key_id().account_id(),

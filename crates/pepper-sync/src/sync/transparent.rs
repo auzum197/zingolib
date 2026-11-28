@@ -4,7 +4,6 @@ use std::ops::Range;
 
 use tokio::sync::mpsc;
 
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus::{self, BlockHeight};
 use zcash_transparent::keys::NonHardenedChildIndex;
 use zip32::AccountId;
@@ -13,8 +12,8 @@ use crate::client::{self, FetchRequest};
 use crate::config::TransparentAddressDiscovery;
 use crate::engine::SyncStateOps as _;
 use crate::error::SyncError;
-use crate::keys;
 use crate::keys::transparent::{TransparentAddressId, TransparentScope};
+use crate::keys::{self, ViewingKey};
 use crate::wallet::traits::SyncWallet;
 use crate::wallet::{KeyIdInterface, ScanTarget};
 
@@ -27,7 +26,7 @@ pub(crate) async fn update_addresses_and_scan_targets<W: SyncWallet>(
     consensus_parameters: &impl consensus::Parameters,
     wallet: &mut W,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     last_known_chain_height: BlockHeight,
     chain_height: BlockHeight,
     config: TransparentAddressDiscovery,
@@ -101,8 +100,13 @@ pub(crate) async fn update_addresses_and_scan_targets<W: SyncWallet>(
     }
 
     // discover new addresses and find scan_targets for relevant transactions
-    for (account_id, ufvk) in ufvks {
-        if let Some(account_pubkey) = ufvk.transparent() {
+    for (account_id, viewing_key) in viewing_keys {
+        let account_pubkey = match viewing_key {
+            ViewingKey::Full(ufvk) => ufvk.transparent(),
+            ViewingKey::Incoming(_) => todo!(),
+            ViewingKey::Outgoing(_) => None,
+        };
+        if let Some(account_pubkey) = account_pubkey {
             for scope in &scopes {
                 // start with the first address index previously unused by the wallet
                 let mut address_index = if let Some(id) = wallet_addresses

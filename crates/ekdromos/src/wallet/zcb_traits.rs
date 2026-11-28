@@ -997,7 +997,7 @@ impl WalletWrite for LightWallet {
 
         match pepper_sync::scan_pending_transaction(
             &chain_type,
-            &SyncWallet::get_unified_full_viewing_keys(self)?,
+            &SyncWallet::get_viewing_keys(self)?,
             self,
             transaction,
             ConfirmationStatus::Mempool(target_height),
@@ -1040,7 +1040,7 @@ impl WalletWrite for LightWallet {
 
             match pepper_sync::scan_pending_transaction(
                 &chain_type,
-                &SyncWallet::get_unified_full_viewing_keys(self)?,
+                &SyncWallet::get_viewing_keys(self)?,
                 self,
                 transaction,
                 ConfirmationStatus::Calculated(sent_transaction.target_height().into()),

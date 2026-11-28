@@ -10,7 +10,6 @@ use tokio::sync::mpsc;
 
 use chain_router::chain::{CompactAction, CompactBlock, CompactTx};
 use incrementalmerkletree::Position;
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::{block::BlockHash, transaction::TxId};
 use zcash_protocol::consensus::{self, BlockHeight};
 use zcash_protocol::{PoolType, ShieldedPool};
@@ -19,6 +18,7 @@ use zip32::AccountId;
 use crate::{
     client::{self, FetchRequest},
     error::{ScanError, ServerError},
+    keys::ViewingKey,
     sync::ScanPriority,
     utils::{get_compact_block_height, get_compact_tx_txid},
     wallet::{NullifierMap, OutputId, ScanTarget, WalletBlock, WalletTransaction},
@@ -159,7 +159,7 @@ async fn boundary_frontiers(
 pub(crate) async fn scan<P>(
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
     consensus_parameters: &P,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     scan_task: ScanTask,
     max_batch_outputs: usize,
 ) -> Result<ScanResults, ScanError>
@@ -237,13 +237,13 @@ where
 
     let checkpoint_heights = witness::checkpoint_heights(scan_range.block_range(), chain_height);
     let consensus_parameters_clone = consensus_parameters.clone();
-    let ufvks_clone = ufvks.clone();
+    let viewing_keys_clone = viewing_keys.clone();
     let decrypt_started = Instant::now();
     let scan_data = tokio::task::spawn_blocking(move || {
         scan_compact_blocks(
             compact_blocks,
             &consensus_parameters_clone,
-            &ufvks_clone,
+            &viewing_keys_clone,
             initial_scan_data,
             max_batch_outputs / 8,
             &checkpoint_heights,
@@ -283,7 +283,7 @@ where
     let wallet_transactions = scan_transactions(
         fetch_request_sender,
         consensus_parameters,
-        ufvks,
+        viewing_keys,
         scan_targets,
         decrypted_note_data,
         &wallet_blocks,

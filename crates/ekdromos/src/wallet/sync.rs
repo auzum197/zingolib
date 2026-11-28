@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use pepper_sync::{
-    keys::transparent::TransparentAddressId,
+    keys::{ViewingKey, transparent::TransparentAddressId},
     wallet::{
         NullifierMap, OutputId, ScanTarget, ShardTrees, SyncState, WalletBlock,
         traits::{
@@ -32,12 +32,15 @@ impl SyncWallet for LightWallet {
         Ok(&mut self.sync_state)
     }
 
-    fn get_unified_full_viewing_keys(
-        &self,
-    ) -> Result<HashMap<AccountId, UnifiedFullViewingKey>, Self::Error> {
+    fn get_viewing_keys(&self) -> Result<HashMap<AccountId, ViewingKey>, Self::Error> {
         self.unified_key_store
             .iter()
-            .map(|(account_id, key)| Ok((*account_id, UnifiedFullViewingKey::try_from(key)?)))
+            .map(|(account_id, key)| {
+                Ok((
+                    *account_id,
+                    ViewingKey::Full(UnifiedFullViewingKey::try_from(key)?),
+                ))
+            })
             .collect()
     }
 

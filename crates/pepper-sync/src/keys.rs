@@ -8,9 +8,10 @@ use orchard::{
     note_encryption::{IronwoodDomain, OrchardDomain},
 };
 use sapling_crypto::{
-    self as sapling, NullifierDerivingKey, SaplingIvk, note_encryption::SaplingDomain,
+    self as sapling, NullifierDerivingKey,
+    note_encryption::{PreparedIncomingViewingKey, SaplingDomain},
 };
-use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_keys::keys::{OutgoingViewingKey, UnifiedFullViewingKey, UnifiedIncomingViewingKey};
 use zcash_note_encryption::Domain;
 use zip32::Scope;
 
@@ -60,6 +61,44 @@ impl<D: Domain, Nf, K: ScanningKeyOps<D, Nf>> ScanningKeyOps<D, Nf> for &K {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum ViewingKey {
+    Full(UnifiedFullViewingKey),
+    Incoming(UnifiedIncomingViewingKey),
+    Outgoing(OutgoingKeys),
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingKeys {
+    pub external: Vec<OutgoingViewingKey>,
+    pub internal: Vec<OutgoingViewingKey>,
+}
+
+impl ViewingKey {
+    pub(crate) fn orchard_fvk(&self) -> Option<&FullViewingKey> {
+        match self {
+            Self::Full(ufvk) => ufvk.orchard(),
+            Self::Incoming(_) | Self::Outgoing(_) => None,
+        }
+    }
+
+    pub(crate) fn orchard_external_ivk(&self) -> Option<IncomingViewingKey> {
+        match self {
+            Self::Full(ufvk) => ufvk.orchard().map(|fvk| fvk.to_ivk(Scope::External)),
+            Self::Incoming(uivk) => uivk.orchard().clone(),
+            Self::Outgoing(_) => None,
+        }
+    }
+
+    pub(crate) fn sapling_external_ivk(&self) -> Option<sapling::zip32::IncomingViewingKey> {
+        match self {
+            Self::Full(ufvk) => ufvk.sapling().map(|dfvk| dfvk.to_external_ivk()),
+            Self::Incoming(uivk) => uivk.sapling().clone(),
+            Self::Outgoing(_) => None,
+        }
+    }
+}
+
 pub(crate) struct ScanningKey<Ivk, Nk> {
     key_id: KeyId,
     ivk: Ivk,
@@ -67,10 +106,10 @@ pub(crate) struct ScanningKey<Ivk, Nk> {
 }
 
 impl ScanningKeyOps<SaplingDomain, sapling::Nullifier>
-    for ScanningKey<SaplingIvk, NullifierDerivingKey>
+    for ScanningKey<PreparedIncomingViewingKey, NullifierDerivingKey>
 {
-    fn prepare(&self) -> sapling::note_encryption::PreparedIncomingViewingKey {
-        sapling_crypto::note_encryption::PreparedIncomingViewingKey::new(&self.ivk)
+    fn prepare(&self) -> PreparedIncomingViewingKey {
+        self.ivk.clone()
     }
 
     fn nf(&self, note: &sapling::Note, position: Position) -> Option<sapling::Nullifier> {
@@ -136,7 +175,8 @@ impl ScanningKeyOps<IronwoodDomain, orchard::note::Nullifier>
 
 /// A set of keys to be used in scanning for decryptable transaction outputs.
 pub(crate) struct ScanningKeys {
-    pub(crate) sapling: HashMap<KeyId, ScanningKey<SaplingIvk, NullifierDerivingKey>>,
+    pub(crate) sapling:
+        HashMap<KeyId, ScanningKey<PreparedIncomingViewingKey, NullifierDerivingKey>>,
     pub(crate) orchard: HashMap<KeyId, ScanningKey<IncomingViewingKey, FullViewingKey>>,
     /// Ironwood scans with the same key material as Orchard, held separately
     /// so the ironwood batch runner has its own key set.
@@ -144,55 +184,94 @@ pub(crate) struct ScanningKeys {
 }
 
 impl ScanningKeys {
-    /// Constructs a [`ScanningKeys`] from an iterator of [`zcash_keys::keys::UnifiedFullViewingKey`]s,
-    /// along with the account identifiers corresponding to those UFVKs.
-    pub(crate) fn from_account_ufvks(
-        ufvks: impl IntoIterator<Item = (zip32::AccountId, UnifiedFullViewingKey)>,
+    /// Constructs a [`ScanningKeys`] from an iterator of [`ViewingKey`]s,
+    /// along with the account identifiers corresponding to those keys.
+    pub(crate) fn from_viewing_keys(
+        viewing_keys: impl IntoIterator<Item = (zip32::AccountId, ViewingKey)>,
     ) -> Self {
         #![allow(clippy::type_complexity)]
 
-        let mut sapling: HashMap<KeyId, ScanningKey<SaplingIvk, NullifierDerivingKey>> =
-            HashMap::new();
+        let mut sapling: HashMap<
+            KeyId,
+            ScanningKey<PreparedIncomingViewingKey, NullifierDerivingKey>,
+        > = HashMap::new();
         let mut orchard: HashMap<KeyId, ScanningKey<IncomingViewingKey, FullViewingKey>> =
             HashMap::new();
         let mut ironwood: HashMap<KeyId, ScanningKey<IncomingViewingKey, FullViewingKey>> =
             HashMap::new();
 
-        for (account_id, ufvk) in ufvks {
-            if let Some(dfvk) = ufvk.sapling() {
-                for scope in [Scope::External, Scope::Internal] {
-                    let key_id = KeyId::from_parts(account_id, scope);
-                    sapling.insert(
-                        key_id,
-                        ScanningKey {
-                            key_id,
-                            ivk: dfvk.to_ivk(scope),
-                            nk: Some(dfvk.to_nk(scope)),
-                        },
-                    );
-                }
-            }
+        for (account_id, viewing_key) in viewing_keys {
+            match viewing_key {
+                ViewingKey::Full(ufvk) => {
+                    if let Some(dfvk) = ufvk.sapling() {
+                        for scope in [Scope::External, Scope::Internal] {
+                            let key_id = KeyId::from_parts(account_id, scope);
+                            sapling.insert(
+                                key_id,
+                                ScanningKey {
+                                    key_id,
+                                    ivk: PreparedIncomingViewingKey::new(&dfvk.to_ivk(scope)),
+                                    nk: Some(dfvk.to_nk(scope)),
+                                },
+                            );
+                        }
+                    }
 
-            if let Some(fvk) = ufvk.orchard() {
-                for scope in [Scope::External, Scope::Internal] {
-                    let key_id = KeyId::from_parts(account_id, scope);
-                    orchard.insert(
-                        key_id,
-                        ScanningKey {
-                            key_id,
-                            ivk: fvk.to_ivk(scope),
-                            nk: Some(fvk.clone()),
-                        },
-                    );
-                    ironwood.insert(
-                        key_id,
-                        ScanningKey {
-                            key_id,
-                            ivk: fvk.to_ivk(scope),
-                            nk: Some(fvk.clone()),
-                        },
-                    );
+                    if let Some(fvk) = ufvk.orchard() {
+                        for scope in [Scope::External, Scope::Internal] {
+                            let key_id = KeyId::from_parts(account_id, scope);
+                            orchard.insert(
+                                key_id,
+                                ScanningKey {
+                                    key_id,
+                                    ivk: fvk.to_ivk(scope),
+                                    nk: Some(fvk.clone()),
+                                },
+                            );
+                            ironwood.insert(
+                                key_id,
+                                ScanningKey {
+                                    key_id,
+                                    ivk: fvk.to_ivk(scope),
+                                    nk: Some(fvk.clone()),
+                                },
+                            );
+                        }
+                    }
                 }
+                ViewingKey::Incoming(uivk) => {
+                    let key_id = KeyId::from_parts(account_id, Scope::External);
+                    if let Some(ivk) = uivk.sapling() {
+                        sapling.insert(
+                            key_id,
+                            ScanningKey {
+                                key_id,
+                                ivk: ivk.prepare(),
+                                nk: None,
+                            },
+                        );
+                    }
+
+                    if let Some(ivk) = uivk.orchard() {
+                        orchard.insert(
+                            key_id,
+                            ScanningKey {
+                                key_id,
+                                ivk: ivk.clone(),
+                                nk: None,
+                            },
+                        );
+                        ironwood.insert(
+                            key_id,
+                            ScanningKey {
+                                key_id,
+                                ivk: ivk.clone(),
+                                nk: None,
+                            },
+                        );
+                    }
+                }
+                ViewingKey::Outgoing(_) => todo!(),
             }
         }
 
