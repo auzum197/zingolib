@@ -1890,10 +1890,28 @@ where
     Ok(())
 }
 
+const RETRY_DELAY_START: Duration = Duration::from_secs(1);
+const RETRY_DELAY_LIMIT: Duration = Duration::from_secs(60);
+
+/// The longest wait before the retry that follows `failures` earlier failures.
+fn retry_delay_limit(failures: u32) -> Duration {
+    RETRY_DELAY_START
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(RETRY_DELAY_LIMIT)
+}
+
+// the wait is random between half of the limit and the limit, so the wallets of a server that failed do not all
+// retry at the same moment
+fn retry_delay(failures: u32) -> Duration {
+    retry_delay_limit(failures).mul_f64(rand::random_range(0.5..=1.0))
+}
+
 /// Sets up mempool stream.
 ///
 /// If there is some raw transaction, send to be scanned.
 /// If the mempool stream message is `None` (a block was mined) or the request failed, setup a new mempool stream.
+/// A failure waits [`retry_delay`] first. The wait doubles on each failure in sequence and starts again when a
+/// stream opens.
 /// Once `shutdown` is cancelled, the transactions the stream already delivered are still sent, then the monitor
 /// returns without opening another stream.
 async fn mempool_monitor(
@@ -1904,6 +1922,7 @@ async fn mempool_monitor(
     events: SyncEmitter,
     tip_cell: Arc<Mutex<u64>>,
 ) -> Result<(), MempoolError> {
+    let mut failures = 0;
     'main: loop {
         if shutdown.is_cancelled() {
             break;
@@ -1911,45 +1930,55 @@ async fn mempool_monitor(
         let response = client::get_mempool_transaction_stream(&sources, policy, &shutdown).await;
 
         match response {
-            Ok(mut mempool_stream) => loop {
-                tokio::select! {
-                    biased;
-                    mempool_stream_message = mempool_stream.try_next() => {
-                        match mempool_stream_message.unwrap_or(None) {
-                            Some(raw_transaction) => {
-                                 let _ignore_error = mempool_transaction_sender
-                                    .send(raw_transaction)
-                                    .await;
-                            }
-                            None => {
-                                // the stream resets when a block is mined, making this the
-                                // lowest-latency tip signal. fetched on an idle path.
-                                tokio::select! {
-                                    tip = sources.tip() => match tip {
-                                        Ok(block_id) => emit_tip_if_advanced(
-                                            &events,
-                                            &tip_cell,
-                                            block_id.value.height,
-                                        ),
-                                        Err(e) => tracing::warn!(
-                                            "Failed to fetch chain tip after mempool stream reset: {e}."
-                                        ),
-                                    },
-                                    _ = shutdown.cancelled() => break 'main,
+            Ok(mut mempool_stream) => {
+                failures = 0;
+                loop {
+                    tokio::select! {
+                        biased;
+                        mempool_stream_message = mempool_stream.try_next() => {
+                            match mempool_stream_message {
+                                Ok(Some(raw_transaction)) => {
+                                    let _ignore_error = mempool_transaction_sender
+                                        .send(raw_transaction)
+                                        .await;
+                                    continue;
                                 }
-                                continue 'main;
+                                Ok(None) => (),
+                                Err(e) => {
+                                    tracing::warn!("Mempool stream failed! Status: {e}.\nRetrying...");
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(retry_delay(failures)) => failures += 1,
+                                        _ = shutdown.cancelled() => break 'main,
+                                    }
+                                }
                             }
+                            // the stream resets when a block is mined, making this the
+                            // lowest-latency tip signal. fetched on an idle path.
+                            tokio::select! {
+                                tip = sources.tip() => match tip {
+                                    Ok(block_id) => emit_tip_if_advanced(
+                                        &events,
+                                        &tip_cell,
+                                        block_id.value.height,
+                                    ),
+                                    Err(e) => tracing::warn!(
+                                        "Failed to fetch chain tip after mempool stream reset: {e}."
+                                    ),
+                                },
+                                _ = shutdown.cancelled() => break 'main,
+                            }
+                            continue 'main;
                         }
-                    }
 
-                    _ = shutdown.cancelled() => break 'main,
+                        _ = shutdown.cancelled() => break 'main,
+                    }
                 }
-            },
+            }
             Err(e @ MempoolError::ShutdownWithoutStream) => return Err(e),
             Err(MempoolError::ServerError(e)) => {
                 tracing::warn!("Mempool stream request failed! Status: {e}.\nRetrying...");
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => (),
+                    _ = tokio::time::sleep(retry_delay(failures)) => failures += 1,
                     _ = shutdown.cancelled() => return Err(MempoolError::ShutdownWithoutStream),
                 }
             }
@@ -1997,6 +2026,151 @@ fn max_nullifier_map_size(performance_level: PerformanceLevel) -> Option<usize> 
 
 #[cfg(test)]
 mod test {
+    mod mempool_retry {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use chain_router::chain::BlockId;
+        use chain_router::{
+            BoxFuture, ChainSource, Integrity, Request, Response, SourceError, SourceInfo,
+            SourceSet, TransportInfo,
+        };
+        use futures::StreamExt as _;
+        use tokio::sync::mpsc;
+        use tokio::time::Instant;
+        use tokio_util::sync::CancellationToken;
+        use zcash_protocol::consensus::BlockHeight;
+
+        use crate::client::Policy;
+        use crate::events::SyncEmitter;
+        use crate::sync::{RETRY_DELAY_LIMIT, mempool_monitor, retry_delay, retry_delay_limit};
+
+        enum Reply {
+            Unavailable,
+            BrokenStream,
+            OpenStream,
+        }
+
+        struct Scripted {
+            info: SourceInfo,
+            replies: Mutex<VecDeque<Reply>>,
+            request_times: Mutex<Vec<Instant>>,
+        }
+
+        impl ChainSource for Scripted {
+            fn info(&self) -> &SourceInfo {
+                &self.info
+            }
+
+            fn execute(&self, request: Request) -> BoxFuture<'_, Result<Response, SourceError>> {
+                Box::pin(async move {
+                    if request != Request::Mempool {
+                        return Ok(Response::Tip(BlockId {
+                            height: BlockHeight::from_u32(1),
+                            hash: None,
+                        }));
+                    }
+                    self.request_times.lock().unwrap().push(Instant::now());
+                    match self.replies.lock().unwrap().pop_front() {
+                        Some(Reply::Unavailable) => Err(SourceError::Unavailable("down".into())),
+                        Some(Reply::BrokenStream) => {
+                            let cut = Err(SourceError::Interrupted("cut".into()));
+                            Ok(Response::Transactions(futures::stream::iter([cut]).boxed()))
+                        }
+                        Some(Reply::OpenStream) | None => {
+                            Ok(Response::Transactions(futures::stream::pending().boxed()))
+                        }
+                    }
+                })
+            }
+        }
+
+        /// The times between the mempool requests of a monitor that gets `replies`.
+        async fn waits(replies: impl IntoIterator<Item = Reply>) -> Vec<Duration> {
+            let source = Arc::new(Scripted {
+                info: SourceInfo::new("scripted", Integrity::Assumed, TransportInfo::direct()),
+                replies: Mutex::new(replies.into_iter().collect()),
+                request_times: Mutex::new(Vec::new()),
+            });
+            let sources = SourceSet::new(
+                vec![source.clone()],
+                Arc::new(chain_router::Failover::default()),
+            );
+            let (transaction_sender, _transaction_receiver) = mpsc::channel(1);
+            let shutdown = CancellationToken::new();
+            let (events, _event_receiver) = SyncEmitter::new(16);
+            let monitor = tokio::spawn(mempool_monitor(
+                Arc::new(sources),
+                Policy::Auto,
+                transaction_sender,
+                shutdown.clone(),
+                events,
+                Arc::new(Mutex::new(0)),
+            ));
+
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            shutdown.cancel();
+            monitor.await.unwrap().unwrap();
+
+            let times = source.request_times.lock().unwrap();
+            times.windows(2).map(|pair| pair[1] - pair[0]).collect()
+        }
+
+        fn assert_wait(wait: Duration, failures: u32) {
+            let limit = retry_delay_limit(failures);
+            assert!(
+                limit / 2 <= wait && wait <= limit,
+                "wait of {wait:?} after {failures} failures, limit {limit:?}"
+            );
+        }
+
+        #[test]
+        fn limit_doubles_until_the_maximum() {
+            let seconds = |failures| retry_delay_limit(failures).as_secs();
+
+            assert_eq!([0, 1, 2, 5].map(seconds), [1, 2, 4, 32]);
+            assert_eq!(retry_delay_limit(6), RETRY_DELAY_LIMIT);
+            assert_eq!(retry_delay_limit(u32::MAX), RETRY_DELAY_LIMIT);
+        }
+
+        #[test]
+        fn delay_is_between_half_of_the_limit_and_the_limit() {
+            for failures in [0, 3, 10] {
+                for _ in 0..1000 {
+                    assert_wait(retry_delay(failures), failures);
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn wait_doubles_while_the_source_is_unavailable() {
+            let waits = waits((0..8).map(|_| Reply::Unavailable)).await;
+
+            assert_eq!(waits.len(), 8);
+            for (failures, wait) in (0..).zip(waits) {
+                assert_wait(wait, failures);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn wait_starts_again_after_a_stream_opens() {
+            let waits = waits([
+                Reply::Unavailable,
+                Reply::Unavailable,
+                Reply::BrokenStream,
+                Reply::Unavailable,
+                Reply::OpenStream,
+            ])
+            .await;
+
+            assert_eq!(waits.len(), 4);
+            for (failures, wait) in [0, 1, 0, 1].into_iter().zip(waits) {
+                assert_wait(wait, failures);
+            }
+        }
+    }
+
     mod process_scan_results_events {
         use std::collections::{BTreeMap, HashMap};
         use std::time::Duration;

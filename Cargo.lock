@@ -2843,6 +2843,7 @@ dependencies = [
  "incrementalmerkletree",
  "memuse",
  "proptest",
+ "rand 0.10.2",
  "rayon",
  "shardtree",
  "simple-mermaid",
