@@ -16,7 +16,7 @@ use zcash_keys::keys::{
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
-use zip32::{AccountId, DiversifierIndex};
+use zip32::{AccountId, DiversifierIndex, Scope};
 
 use crate::chain::ChainType;
 use crate::serialization::ReadableWriteable;
@@ -65,6 +65,35 @@ impl UnifiedAddressId {
 pub struct OutgoingKeys {
     pub external: Vec<OutgoingViewingKey>,
     pub internal: Vec<OutgoingViewingKey>,
+}
+
+impl OutgoingKeys {
+    pub fn from_ufvk(ufvk: &UnifiedFullViewingKey) -> Self {
+        let ovks = |scope| {
+            let sapling = ufvk
+                .sapling()
+                .map(|dfvk| OutgoingViewingKey::from(dfvk.to_ovk(scope)));
+            let orchard = ufvk
+                .orchard()
+                .map(|fvk| OutgoingViewingKey::from(fvk.to_ovk(scope)));
+            let transparent = ufvk.transparent().map(|pubkey| {
+                OutgoingViewingKey::from(match scope {
+                    Scope::External => pubkey.external_ovk().as_bytes(),
+                    Scope::Internal => pubkey.internal_ovk().as_bytes(),
+                })
+            });
+
+            [sapling, orchard, transparent]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+        Self {
+            external: ovks(Scope::External),
+            internal: ovks(Scope::Internal),
+        }
+    }
 }
 
 /// In-memory store for wallet spending or viewing keys
@@ -597,6 +626,36 @@ fn key_store_length_past_the_input_is_an_error_not_an_allocation() {
 #[cfg(test)]
 fn test_usk() -> UnifiedSpendingKey {
     UnifiedSpendingKey::from_seed(&ChainType::Mainnet, &[7; 32], AccountId::ZERO).unwrap()
+}
+
+#[test]
+fn outgoing_keys_from_ufvk() {
+    let ufvk = test_usk().to_unified_full_viewing_key();
+    let outgoing_keys = OutgoingKeys::from_ufvk(&ufvk);
+    let bytes =
+        |ovks: &[OutgoingViewingKey]| ovks.iter().map(|ovk| *ovk.as_ref()).collect::<Vec<_>>();
+
+    for (scope, ovks) in [
+        (Scope::External, bytes(&outgoing_keys.external)),
+        (Scope::Internal, bytes(&outgoing_keys.internal)),
+    ] {
+        let transparent = ufvk.transparent().unwrap();
+        assert_eq!(
+            ovks,
+            [
+                ufvk.sapling().unwrap().to_ovk(scope).0,
+                *ufvk.orchard().unwrap().to_ovk(scope).as_ref(),
+                match scope {
+                    Scope::External => transparent.external_ovk().as_bytes(),
+                    Scope::Internal => transparent.internal_ovk().as_bytes(),
+                },
+            ]
+        );
+    }
+    assert_ne!(
+        bytes(&outgoing_keys.external),
+        bytes(&outgoing_keys.internal)
+    );
 }
 
 #[cfg(test)]

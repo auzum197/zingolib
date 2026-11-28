@@ -13,7 +13,7 @@ use sapling_crypto::{
     bundle::{GrothProofBytes, OutputDescription},
     note_encryption::SaplingDomain,
 };
-use zcash_keys::{address::UnifiedAddress, keys::OutgoingViewingKey};
+use zcash_keys::address::UnifiedAddress;
 use zcash_note_encryption::{BatchDomain, Domain, ENC_CIPHERTEXT_SIZE, ShieldedOutput};
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::{
@@ -36,7 +36,7 @@ use crate::{
         WalletTransactionOps as _,
     },
     error::{ScanError, ServerError},
-    keys::{self, KeyId, ViewingKey, transparent::TransparentAddressId},
+    keys::{self, KeyId, OutgoingKeys, ViewingKey, transparent::TransparentAddressId},
     wallet::{
         IronwoodNote, NoteInterface, NullifierMap, OrchardNote, OutgoingIronwoodNote, OutgoingNote,
         OutgoingNoteInterface, OutgoingOrchardNote, OutgoingSaplingNote, OutputId, OutputInterface,
@@ -267,12 +267,6 @@ pub(crate) fn scan_transaction(
                                 &dfvk.to_ivk(scope),
                             ),
                         ));
-                        add_unified_ovk(
-                            &mut sapling_ovks,
-                            &mut orchard_ovks,
-                            key_id,
-                            dfvk.to_ovk(scope).into(),
-                        );
                     }
                 }
 
@@ -288,29 +282,15 @@ pub(crate) fn scan_transaction(
                             key_id,
                             orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)),
                         ));
-                        add_unified_ovk(
-                            &mut sapling_ovks,
-                            &mut orchard_ovks,
-                            key_id,
-                            fvk.to_ovk(scope).into(),
-                        );
                     }
                 }
 
-                if let Some(tkeys) = ufvk.transparent() {
-                    add_unified_ovk(
-                        &mut sapling_ovks,
-                        &mut orchard_ovks,
-                        KeyId::from_parts(*account_id, Scope::External),
-                        OutgoingViewingKey::from(tkeys.external_ovk().as_bytes()),
-                    );
-                    add_unified_ovk(
-                        &mut sapling_ovks,
-                        &mut orchard_ovks,
-                        KeyId::from_parts(*account_id, Scope::Internal),
-                        OutgoingViewingKey::from(tkeys.internal_ovk().as_bytes()),
-                    );
-                }
+                add_outgoing_keys(
+                    &mut sapling_ovks,
+                    &mut orchard_ovks,
+                    *account_id,
+                    &OutgoingKeys::from_ufvk(ufvk),
+                );
             }
             ViewingKey::Incoming(uivk) => {
                 let key_id = KeyId::from_parts(*account_id, Scope::External);
@@ -325,7 +305,12 @@ pub(crate) fn scan_transaction(
                         .push((key_id, orchard::keys::PreparedIncomingViewingKey::new(ivk)));
                 }
             }
-            ViewingKey::Outgoing(_) => todo!(),
+            ViewingKey::Outgoing(outgoing_keys) => add_outgoing_keys(
+                &mut sapling_ovks,
+                &mut orchard_ovks,
+                *account_id,
+                outgoing_keys,
+            ),
         }
     }
 
@@ -527,14 +512,22 @@ pub(crate) fn scan_transaction(
     ))
 }
 
-fn add_unified_ovk(
+fn add_outgoing_keys(
     sapling_ovks: &mut Vec<(KeyId, sapling_crypto::keys::OutgoingViewingKey)>,
     orchard_ovks: &mut Vec<(KeyId, orchard::keys::OutgoingViewingKey)>,
-    key_id: KeyId,
-    ovk: OutgoingViewingKey,
+    account_id: AccountId,
+    outgoing_keys: &OutgoingKeys,
 ) {
-    sapling_ovks.push((key_id, ovk.into()));
-    orchard_ovks.push((key_id, ovk.into()));
+    for (scope, ovks) in [
+        (Scope::External, &outgoing_keys.external),
+        (Scope::Internal, &outgoing_keys.internal),
+    ] {
+        let key_id = KeyId::from_parts(account_id, scope);
+        for &ovk in ovks {
+            sapling_ovks.push((key_id, ovk.into()));
+            orchard_ovks.push((key_id, ovk.into()));
+        }
+    }
 }
 
 fn scan_incoming_coins<P: consensus::Parameters>(
