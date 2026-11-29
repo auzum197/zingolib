@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{RwLock, mpsc, watch};
@@ -28,7 +28,7 @@ use crate::error::{
     ContinuityError, MempoolError, ScanError, ServerError, SyncError, SyncModeError,
     SyncStatusError,
 };
-use crate::events::{CommitTiming, ScanTiming, SyncEmitter, SyncEvent, emit_tip_if_advanced};
+use crate::events::{CommitTiming, ScanTiming, SyncEmitter, SyncEvent};
 use crate::keys::transparent::TransparentAddressId;
 use crate::scan::ScanResults;
 use crate::scan::decoys::Blocks;
@@ -55,6 +55,7 @@ pub(crate) mod transparent;
 
 pub(crate) mod spend;
 pub(crate) mod state;
+pub(crate) mod tip;
 
 pub(crate) use ekdromos_common::engine::VerifyEnd;
 pub use ekdromos_common::sync::{ScanPriority, ScanRange};
@@ -222,25 +223,23 @@ where
     let (mempool_transaction_sender, mut mempool_transaction_receiver) = mpsc::channel(100);
     let shutdown_mempool = CancellationToken::new();
     let mempool_shutdown = shutdown_mempool.clone();
-    // dedupes `TipMoved` between the sync loop and the mempool monitor
-    let tip_cell = Arc::new(Mutex::new(0u64));
-    let mempool_events = events.clone();
-    let mempool_tip_cell = tip_cell.clone();
+    let (termination_sender, termination_receiver) = mpsc::unbounded_channel();
+    let tip_sources = sources.clone();
     let mempool_handle = tokio::spawn(async move {
         mempool_monitor(
             sources,
             policy,
             mempool_transaction_sender,
+            termination_sender,
             mempool_shutdown,
-            mempool_events,
-            mempool_tip_cell,
         )
         .await
     });
 
     let mut wallet_guard = wallet.write().await;
 
-    let chain_height = client::get_chain_height(fetch_request_sender.clone()).await?;
+    let chain_tip = client::get_chain_tip(fetch_request_sender.clone()).await?;
+    let chain_height = chain_tip.height;
     if chain_height == 0.into() {
         return Err(SyncError::ServerError(ServerError::GenesisBlockOnly));
     }
@@ -334,7 +333,15 @@ where
     events.emit(SyncEvent::ScanPlanUpdated {
         ranges: initial_scan_plan.clone(),
     });
-    emit_tip_if_advanced(&events, &tip_cell, chain_height);
+    events.emit(SyncEvent::TipMoved { to: chain_height });
+    let tip_follower = tokio::spawn(tip::follow_tip(
+        tip_sources,
+        policy,
+        tip::ChainTip::new(chain_tip),
+        termination_receiver,
+        events.clone(),
+        shutdown_mempool.clone(),
+    ));
 
     drop(wallet_guard);
 
@@ -424,6 +431,7 @@ where
                             .map_err(SyncError::WalletError)?;
                         drop(wallet_guard);
                         mempool_handle.abort();
+                        tip_follower.abort();
                         fetcher_handle.abort();
                         tracing::info!("Sync successfully shutdown.");
 
@@ -515,6 +523,7 @@ where
         Err(e @ MempoolError::ShutdownWithoutStream) => tracing::warn!("{e}"),
         Err(e) => return Err(e.into()),
     }
+    tip_follower.await.expect("task panicked");
     fetcher_handle.await.expect("task panicked");
 
     Ok(build_sync_result(sync_status, &initial_sync_state))
@@ -1890,19 +1899,28 @@ where
     Ok(())
 }
 
+/// How a mempool stream stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MempoolStreamTermination {
+    /// The source closed the stream, which it does when a block is mined.
+    Closed,
+    /// The stream stopped with an error.
+    Failed,
+}
+
 /// Sets up mempool stream.
 ///
 /// If there is some raw transaction, send to be scanned.
-/// If the mempool stream message is `None` (a block was mined) or the request failed, setup a new mempool stream.
+/// If the mempool stream stops or the request failed, setup a new mempool stream. A stream that stops sends its
+/// [`MempoolStreamTermination`], which is the signal to request the chain tip.
 /// Once `shutdown` is cancelled, the transactions the stream already delivered are still sent, then the monitor
 /// returns without opening another stream.
 async fn mempool_monitor(
     sources: Arc<SourceSet>,
     policy: Policy,
     mempool_transaction_sender: mpsc::Sender<RawTransaction>,
+    termination_sender: mpsc::UnboundedSender<MempoolStreamTermination>,
     shutdown: CancellationToken,
-    events: SyncEmitter,
-    tip_cell: Arc<Mutex<u64>>,
 ) -> Result<(), MempoolError> {
     'main: loop {
         if shutdown.is_cancelled() {
@@ -1915,31 +1933,21 @@ async fn mempool_monitor(
                 tokio::select! {
                     biased;
                     mempool_stream_message = mempool_stream.try_next() => {
-                        match mempool_stream_message.unwrap_or(None) {
-                            Some(raw_transaction) => {
-                                 let _ignore_error = mempool_transaction_sender
+                        let termination = match mempool_stream_message {
+                            Ok(Some(raw_transaction)) => {
+                                let _ignore_error = mempool_transaction_sender
                                     .send(raw_transaction)
                                     .await;
+                                continue;
                             }
-                            None => {
-                                // the stream resets when a block is mined, making this the
-                                // lowest-latency tip signal. fetched on an idle path.
-                                tokio::select! {
-                                    tip = sources.tip() => match tip {
-                                        Ok(block_id) => emit_tip_if_advanced(
-                                            &events,
-                                            &tip_cell,
-                                            block_id.value.height,
-                                        ),
-                                        Err(e) => tracing::warn!(
-                                            "Failed to fetch chain tip after mempool stream reset: {e}."
-                                        ),
-                                    },
-                                    _ = shutdown.cancelled() => break 'main,
-                                }
-                                continue 'main;
+                            Ok(None) => MempoolStreamTermination::Closed,
+                            Err(e) => {
+                                tracing::warn!("Mempool stream failed! Status: {e}.");
+                                MempoolStreamTermination::Failed
                             }
-                        }
+                        };
+                        let _ignore_error = termination_sender.send(termination);
+                        continue 'main;
                     }
 
                     _ = shutdown.cancelled() => break 'main,
@@ -1997,6 +2005,106 @@ fn max_nullifier_map_size(performance_level: PerformanceLevel) -> Option<usize> 
 
 #[cfg(test)]
 mod test {
+    mod mempool_stream_terminations {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use chain_router::chain::RawTransaction;
+        use chain_router::{
+            BoxFuture, ChainSource, Integrity, Request, Response, ResponseStream, SourceError,
+            SourceInfo, SourceSet, TransportInfo,
+        };
+        use futures::StreamExt as _;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::client::Policy;
+        use crate::sync::{MempoolStreamTermination, mempool_monitor};
+
+        struct Scripted {
+            info: SourceInfo,
+            streams: Mutex<VecDeque<Vec<Result<RawTransaction, SourceError>>>>,
+        }
+
+        impl ChainSource for Scripted {
+            fn info(&self) -> &SourceInfo {
+                &self.info
+            }
+
+            fn execute(&self, _request: Request) -> BoxFuture<'_, Result<Response, SourceError>> {
+                Box::pin(async move {
+                    let stream: ResponseStream<RawTransaction> =
+                        match self.streams.lock().unwrap().pop_front() {
+                            Some(messages) => futures::stream::iter(messages).boxed(),
+                            None => futures::stream::pending().boxed(),
+                        };
+                    Ok(Response::Transactions(stream))
+                })
+            }
+        }
+
+        fn transaction(tag: u8) -> RawTransaction {
+            RawTransaction {
+                data: vec![tag],
+                mined_height: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn stream_that_stops_sends_its_transactions_and_its_termination() {
+            let source = Scripted {
+                info: SourceInfo::new("scripted", Integrity::Assumed, TransportInfo::direct()),
+                streams: Mutex::new(VecDeque::from([
+                    vec![Ok(transaction(1)), Ok(transaction(2))],
+                    vec![
+                        Ok(transaction(3)),
+                        Err(SourceError::Interrupted("cut".into())),
+                    ],
+                ])),
+            };
+            let sources = SourceSet::new(
+                vec![Arc::new(source)],
+                Arc::new(chain_router::Failover::default()),
+            );
+            let (transaction_sender, mut transaction_receiver) = mpsc::channel(8);
+            let (termination_sender, mut termination_receiver) = mpsc::unbounded_channel();
+            let shutdown = CancellationToken::new();
+            let monitor = tokio::spawn(mempool_monitor(
+                Arc::new(sources),
+                Policy::Auto,
+                transaction_sender,
+                termination_sender,
+                shutdown.clone(),
+            ));
+
+            let mut terminations = Vec::new();
+            for _ in 0..2 {
+                let termination =
+                    tokio::time::timeout(Duration::from_secs(5), termination_receiver.recv())
+                        .await
+                        .expect("each stream that stops sends its termination");
+                terminations.extend(termination);
+            }
+            assert_eq!(
+                terminations,
+                [
+                    MempoolStreamTermination::Closed,
+                    MempoolStreamTermination::Failed
+                ]
+            );
+            shutdown.cancel();
+            monitor.await.unwrap().unwrap();
+
+            let mut transactions = Vec::new();
+            while let Some(transaction) = transaction_receiver.recv().await {
+                transactions.push(transaction.data[0]);
+            }
+            assert_eq!(transactions, [1, 2, 3]);
+            assert_eq!(termination_receiver.recv().await, None);
+        }
+    }
+
     mod process_scan_results_events {
         use std::collections::{BTreeMap, HashMap};
         use std::time::Duration;

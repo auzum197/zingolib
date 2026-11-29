@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 
 ### Fixed
+- `SyncEvent::TipMoved` is announced for a block whose mempool stream closed before the source reported
+  the block as its tip. The tip was requested one time after the stream closed. It is now requested again
+  after 1, 2, 4 and 8 seconds while it is unchanged.
 - A hash discontinuity more than `MAX_REORG_ALLOWANCE` blocks below the chain height the wallet's
   state was formed against clears the wallet with the chain error. The depth was measured from the
   wallet's highest scanned block, so a wallet stopped between the batches of a task attempted a

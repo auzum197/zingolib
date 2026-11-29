@@ -180,12 +180,12 @@ pub enum FetchRequest {
     ),
 }
 
-/// Gets the height of the blockchain from the server.
+/// Gets the height and the hash of the chain tip from the server.
 ///
 /// Requires [`crate::client::fetch::fetch`] to be running concurrently, connected via the `fetch_request` channel.
-pub(crate) async fn get_chain_height(
+pub(crate) async fn get_chain_tip(
     fetch_request_sender: UnboundedSender<FetchRequest>,
-) -> Result<BlockHeight, ServerError> {
+) -> Result<BlockId, ServerError> {
     let (reply_sender, reply_receiver) = oneshot::channel();
     fetch_request_sender
         .send(FetchRequest::ChainTip(reply_sender))
@@ -197,7 +197,7 @@ pub(crate) async fn get_chain_height(
         }
     };
 
-    Ok(chain_tip.height)
+    Ok(chain_tip)
 }
 
 /// Gets the compact block of the given block height from the server.

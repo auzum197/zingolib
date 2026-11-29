@@ -73,6 +73,7 @@ ekdromos-common = { workspace = true, features = ["test-features"] }
 zcash_protocol = { workspace = true, features = [ "local-consensus"] }
 criterion.workspace = true
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "commit"
