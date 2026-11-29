@@ -2,12 +2,17 @@
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
-use bip0039::{English, Mnemonic};
+use bip0039::English;
 use http::uri::InvalidUri;
 
 use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
 
+pub use bip0039::Mnemonic;
 pub use ekdromos_common::chain::{ChainType, InvalidChainType, LocalNetwork, REGTEST_NETWORK};
+pub use ekdromos_common::keys::OutgoingKeys;
+pub use zcash_keys::keys::{
+    OutgoingViewingKey, UnifiedFullViewingKey, UnifiedIncomingViewingKey, UnifiedSpendingKey,
+};
 
 use crate::wallet::{
     WalletBase, WalletSettings,
@@ -30,7 +35,7 @@ pub enum Birthday {
 }
 
 /// Configuration data for the construction of a [`crate::wallet::LightWallet`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum WalletConfig {
     /// Generate a wallet with a new seed for a number of accounts.
     NewSeed {
@@ -40,25 +45,102 @@ pub enum WalletConfig {
     },
     /// Generate a wallet from a mnemonic phrase for a number of accounts.
     MnemonicPhrase {
-        mnemonic_phrase: String,
+        mnemonic: Mnemonic,
         no_of_accounts: NonZeroU32,
         birthday: Birthday,
         wallet_settings: WalletSettings,
     },
-    /// Generate a wallet from an encoded unified full viewing key.
-    // TODO: take concrete UFVK type
+    /// Generate a wallet from a unified full viewing key.
     Ufvk {
-        ufvk: String,
+        ufvk: UnifiedFullViewingKey,
+        birthday: Birthday,
+        wallet_settings: WalletSettings,
+    },
+    Uivk {
+        uivk: UnifiedIncomingViewingKey,
+        birthday: Birthday,
+        wallet_settings: WalletSettings,
+    },
+    Ovk {
+        ovks: OutgoingKeys,
         birthday: Birthday,
         wallet_settings: WalletSettings,
     },
     /// Generate a wallet from a unified spending key.
-    // TODO: take concrete USK type
     Usk {
-        usk: Vec<u8>,
+        usk: UnifiedSpendingKey,
         birthday: Birthday,
         wallet_settings: WalletSettings,
     },
+}
+
+impl std::fmt::Debug for WalletConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WalletConfig::NewSeed {
+                no_of_accounts,
+                birthday,
+                wallet_settings,
+            } => f
+                .debug_struct("NewSeed")
+                .field("no_of_accounts", no_of_accounts)
+                .field("birthday", birthday)
+                .field("wallet_settings", wallet_settings)
+                .finish(),
+            WalletConfig::MnemonicPhrase {
+                mnemonic: _,
+                no_of_accounts,
+                birthday,
+                wallet_settings,
+            } => f
+                .debug_struct("MnemonicPhrase")
+                .field("mnemonic", &"...")
+                .field("no_of_accounts", no_of_accounts)
+                .field("birthday", birthday)
+                .field("wallet_settings", wallet_settings)
+                .finish(),
+            WalletConfig::Ufvk {
+                ufvk,
+                birthday,
+                wallet_settings,
+            } => f
+                .debug_struct("Ufvk")
+                .field("ufvk", ufvk)
+                .field("birthday", birthday)
+                .field("wallet_settings", wallet_settings)
+                .finish(),
+            WalletConfig::Uivk {
+                uivk,
+                birthday,
+                wallet_settings,
+            } => f
+                .debug_struct("Uivk")
+                .field("uivk", uivk)
+                .field("birthday", birthday)
+                .field("wallet_settings", wallet_settings)
+                .finish(),
+            WalletConfig::Ovk {
+                ovks,
+                birthday,
+                wallet_settings,
+            } => f
+                .debug_struct("Ovk")
+                .field("ovks", ovks)
+                .field("birthday", birthday)
+                .field("wallet_settings", wallet_settings)
+                .finish(),
+            WalletConfig::Usk {
+                usk,
+                birthday,
+                wallet_settings,
+            } => f
+                .debug_struct("Usk")
+                .field("usk", usk)
+                .field("birthday", birthday)
+                .field("wallet_settings", wallet_settings)
+                .finish(),
+        }
+    }
 }
 
 impl Birthday {
@@ -80,6 +162,8 @@ impl WalletConfig {
             WalletConfig::NewSeed { birthday, .. }
             | WalletConfig::MnemonicPhrase { birthday, .. }
             | WalletConfig::Ufvk { birthday, .. }
+            | WalletConfig::Uivk { birthday, .. }
+            | WalletConfig::Ovk { birthday, .. }
             | WalletConfig::Usk { birthday, .. } => birthday,
         }
     }
@@ -95,20 +179,18 @@ impl WalletConfig {
                 birthday,
                 wallet_settings,
             } => WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: Mnemonic::<English>::generate(bip0039::Count::Words24)
-                    .into_phrase(),
+                mnemonic: Mnemonic::<English>::generate(bip0039::Count::Words24),
                 no_of_accounts,
                 birthday,
                 wallet_settings,
             }
             .resolve(chain_type),
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: mnemonic,
+                mnemonic,
                 no_of_accounts,
                 birthday,
                 wallet_settings,
             } => {
-                let mnemonic = Mnemonic::from_phrase(mnemonic)?;
                 let no_of_accounts = u32::from(no_of_accounts);
                 let unified_key_store = (0..no_of_accounts)
                     .map(|account_index| {
@@ -135,8 +217,41 @@ impl WalletConfig {
                 let mut unified_key_store = BTreeMap::new();
                 unified_key_store.insert(
                     zip32::AccountId::ZERO,
-                    UnifiedKeyStore::new_from_ufvk(chain_type, ufvk)?,
+                    UnifiedKeyStore::View(Box::new(ufvk)),
                 );
+                Ok(WalletBase {
+                    unified_key_store,
+                    mnemonic: None,
+                    birthday: birthday.height(chain_type)?,
+                    wallet_settings,
+                    encryption: None,
+                })
+            }
+            WalletConfig::Uivk {
+                uivk,
+                birthday,
+                wallet_settings,
+            } => {
+                let mut unified_key_store = BTreeMap::new();
+                unified_key_store.insert(
+                    zip32::AccountId::ZERO,
+                    UnifiedKeyStore::Incoming(Box::new(uivk)),
+                );
+                Ok(WalletBase {
+                    unified_key_store,
+                    mnemonic: None,
+                    birthday: birthday.height(chain_type)?,
+                    wallet_settings,
+                    encryption: None,
+                })
+            }
+            WalletConfig::Ovk {
+                ovks,
+                birthday,
+                wallet_settings,
+            } => {
+                let mut unified_key_store = BTreeMap::new();
+                unified_key_store.insert(zip32::AccountId::ZERO, UnifiedKeyStore::Outgoing(ovks));
                 Ok(WalletBase {
                     unified_key_store,
                     mnemonic: None,
@@ -153,7 +268,7 @@ impl WalletConfig {
                 let mut unified_key_store = BTreeMap::new();
                 unified_key_store.insert(
                     zip32::AccountId::ZERO,
-                    UnifiedKeyStore::new_from_usk(usk.as_slice())?,
+                    UnifiedKeyStore::Spend(Box::new(usk)),
                 );
                 Ok(WalletBase {
                     unified_key_store,
@@ -191,4 +306,23 @@ pub fn construct_lightwalletd_uri(server: Option<String>) -> Result<http::Uri, I
         None => DEFAULT_INDEXER_URI.to_string(),
     }
     .parse()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_mnemonic() {
+        let mnemonic = Mnemonic::<English>::generate(bip0039::Count::Words24);
+        let phrase = mnemonic.phrase().to_string();
+        let wallet_config = WalletConfig::MnemonicPhrase {
+            mnemonic,
+            no_of_accounts: NonZeroU32::MIN,
+            birthday: Birthday::Height(1),
+            wallet_settings: WalletSettings::default(),
+        };
+
+        assert!(!format!("{wallet_config:?}").contains(&phrase));
+    }
 }

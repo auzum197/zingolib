@@ -8,7 +8,7 @@
 
 use std::num::NonZeroU32;
 
-use ekdromos::config::{Birthday, ChainType, WalletConfig};
+use ekdromos::config::{Birthday, ChainType, Mnemonic, WalletConfig};
 use ekdromos::config::{LocalNetwork, REGTEST_NETWORK};
 use ekdromos::lightclient::LightClient;
 use ekdromos::lightclient::store::FileStore;
@@ -108,7 +108,7 @@ pub async fn build_client(
     client_builder
         .build_client(
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: mnemonic_phrase.to_string(),
+                mnemonic: Mnemonic::from_phrase(mnemonic_phrase).unwrap(),
                 no_of_accounts: NonZeroU32::try_from(1).expect("hard-coded integer"),
                 birthday: Birthday::Height(birthday),
                 wallet_settings: default_test_wallet_settings(),

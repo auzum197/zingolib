@@ -8,7 +8,6 @@ use incrementalmerkletree::{Marking, Position, Retention};
 use orchard::tree::MerkleHashOrchard;
 use sapling_crypto::Node;
 use tokio::sync::mpsc;
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_note_encryption::Domain;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{self, BlockHeight};
@@ -18,7 +17,7 @@ use crate::{
     client::{self, FetchRequest},
     engine::WalletBlockOps as _,
     error::{ContinuityError, ScanError, ServerError},
-    keys::{KeyId, ScanningKeyOps, ScanningKeys},
+    keys::{KeyId, ScanningKeyOps, ScanningKeys, ViewingKey},
     utils::{
         get_compact_block_hash, get_compact_block_height, get_compact_block_prev_hash,
         get_compact_tx_txid,
@@ -39,7 +38,7 @@ mod runners;
 pub(super) fn scan_compact_blocks<P>(
     compact_blocks: Vec<CompactBlock>,
     consensus_parameters: &P,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     initial_scan_data: InitialScanData,
     trial_decrypt_task_size: usize,
     checkpoint_heights: &BTreeSet<BlockHeight>,
@@ -53,7 +52,7 @@ where
         initial_scan_data.end_seam_block.as_ref(),
     )?;
 
-    let scanning_keys = ScanningKeys::from_account_ufvks(ufvks.clone());
+    let scanning_keys = ScanningKeys::from_viewing_keys(viewing_keys.clone());
     let mut runners = trial_decrypt(
         consensus_parameters,
         &scanning_keys,

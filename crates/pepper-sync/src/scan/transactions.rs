@@ -13,10 +13,7 @@ use sapling_crypto::{
     bundle::{GrothProofBytes, OutputDescription},
     note_encryption::SaplingDomain,
 };
-use zcash_keys::{
-    address::UnifiedAddress,
-    keys::{OutgoingViewingKey, UnifiedFullViewingKey},
-};
+use zcash_keys::address::UnifiedAddress;
 use zcash_note_encryption::{BatchDomain, Domain, ENC_CIPHERTEXT_SIZE, ShieldedOutput};
 use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::{
@@ -39,7 +36,7 @@ use crate::{
         WalletTransactionOps as _,
     },
     error::{ScanError, ServerError},
-    keys::{self, KeyId, transparent::TransparentAddressId},
+    keys::{self, KeyId, OutgoingKeys, ViewingKey, transparent::TransparentAddressId},
     wallet::{
         IronwoodNote, NoteInterface, NullifierMap, OrchardNote, OutgoingIronwoodNote, OutgoingNote,
         OutgoingNoteInterface, OutgoingOrchardNote, OutgoingSaplingNote, OutputId, OutputInterface,
@@ -90,7 +87,7 @@ impl<Proof> ShieldedOutputExt<SaplingDomain> for OutputDescription<Proof> {
 pub(crate) async fn scan_transactions(
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
     consensus_parameters: &impl consensus::Parameters,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     scan_targets: BTreeSet<ScanTarget>,
     decrypted_note_data: DecryptedNoteData,
     wallet_blocks: &BTreeMap<BlockHeight, WalletBlock>,
@@ -200,7 +197,7 @@ pub(crate) async fn scan_transactions(
         let confirmation_status = ConfirmationStatus::Confirmed(block_height);
         let wallet_transaction = scan_transaction(
             consensus_parameters,
-            ufvks,
+            viewing_keys,
             scan_target.txid,
             transaction,
             confirmation_status,
@@ -217,7 +214,7 @@ pub(crate) async fn scan_transactions(
 }
 
 /// Scans `transaction` with the given `status` and returns [`crate::wallet::WalletTransaction`], decrypting all
-/// incoming and outgoing notes with `ufvks` and adding any transparent coins matching `transparent_addresses`.
+/// incoming and outgoing notes with `viewing_keys` and adding any transparent coins matching `transparent_addresses`.
 ///
 /// `decrypted_note_data` will be `None` for pending transactions. For confirmed transactions, it must contain the
 /// nullifiers and positions for each note to be decrypted. This will have been obtained during compact block scanning.
@@ -229,7 +226,7 @@ pub(crate) async fn scan_transactions(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_transaction(
     consensus_parameters: &impl consensus::Parameters,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     txid: TxId,
     transaction: Transaction,
     status: ConfirmationStatus,
@@ -258,59 +255,62 @@ pub(crate) fn scan_transaction(
     let mut orchard_ivks = Vec::new();
     let mut orchard_ovks = Vec::new();
     let mut ironwood_ivks = Vec::new();
-    for (account_id, ufvk) in ufvks {
-        if let Some(dfvk) = ufvk.sapling() {
-            for scope in [Scope::External, Scope::Internal] {
-                let key_id = KeyId::from_parts(*account_id, scope);
-                sapling_ivks.push((
-                    key_id,
-                    sapling_crypto::note_encryption::PreparedIncomingViewingKey::new(
-                        &dfvk.to_ivk(scope),
-                    ),
-                ));
-                add_unified_ovk(
+    for (account_id, viewing_key) in viewing_keys {
+        match viewing_key {
+            ViewingKey::Full(ufvk) => {
+                if let Some(dfvk) = ufvk.sapling() {
+                    for scope in [Scope::External, Scope::Internal] {
+                        let key_id = KeyId::from_parts(*account_id, scope);
+                        sapling_ivks.push((
+                            key_id,
+                            sapling_crypto::note_encryption::PreparedIncomingViewingKey::new(
+                                &dfvk.to_ivk(scope),
+                            ),
+                        ));
+                    }
+                }
+
+                if let Some(fvk) = ufvk.orchard() {
+                    for scope in [Scope::External, Scope::Internal] {
+                        let key_id = KeyId::from_parts(*account_id, scope);
+                        orchard_ivks.push((
+                            key_id,
+                            orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)),
+                        ));
+                        // Ironwood outputs decrypt with the same orchard key material.
+                        ironwood_ivks.push((
+                            key_id,
+                            orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)),
+                        ));
+                    }
+                }
+
+                add_outgoing_keys(
                     &mut sapling_ovks,
                     &mut orchard_ovks,
-                    key_id,
-                    dfvk.to_ovk(scope).into(),
+                    *account_id,
+                    &OutgoingKeys::from_ufvk(ufvk),
                 );
             }
-        }
+            ViewingKey::Incoming(uivk) => {
+                let key_id = KeyId::from_parts(*account_id, Scope::External);
+                if let Some(ivk) = uivk.sapling() {
+                    sapling_ivks.push((key_id, ivk.prepare()));
+                }
 
-        if let Some(fvk) = ufvk.orchard() {
-            for scope in [Scope::External, Scope::Internal] {
-                let key_id = KeyId::from_parts(*account_id, scope);
-                orchard_ivks.push((
-                    key_id,
-                    orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)),
-                ));
-                // Ironwood outputs decrypt with the same orchard key material.
-                ironwood_ivks.push((
-                    key_id,
-                    orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)),
-                ));
-                add_unified_ovk(
-                    &mut sapling_ovks,
-                    &mut orchard_ovks,
-                    key_id,
-                    fvk.to_ovk(scope).into(),
-                );
+                if let Some(ivk) = uivk.orchard() {
+                    orchard_ivks
+                        .push((key_id, orchard::keys::PreparedIncomingViewingKey::new(ivk)));
+                    ironwood_ivks
+                        .push((key_id, orchard::keys::PreparedIncomingViewingKey::new(ivk)));
+                }
             }
-        }
-
-        if let Some(tkeys) = ufvk.transparent() {
-            add_unified_ovk(
+            ViewingKey::Outgoing(outgoing_keys) => add_outgoing_keys(
                 &mut sapling_ovks,
                 &mut orchard_ovks,
-                KeyId::from_parts(*account_id, Scope::External),
-                OutgoingViewingKey::from(tkeys.external_ovk().as_bytes()),
-            );
-            add_unified_ovk(
-                &mut sapling_ovks,
-                &mut orchard_ovks,
-                KeyId::from_parts(*account_id, Scope::Internal),
-                OutgoingViewingKey::from(tkeys.internal_ovk().as_bytes()),
-            );
+                *account_id,
+                outgoing_keys,
+            ),
         }
     }
 
@@ -428,9 +428,9 @@ pub(crate) fn scan_transaction(
                     note.set_nullifier_and_position(*nullifier, *position);
                 } else if !data.ironwood_nullifiers_and_positions.is_empty() {
                     return Err(ScanError::DecryptedNoteDataNotFound(note.output_id()));
-                } else if let Some(fvk) = ufvks
+                } else if let Some(fvk) = viewing_keys
                     .get(&note.key_id().account_id)
-                    .and_then(zcash_keys::keys::UnifiedFullViewingKey::orchard)
+                    .and_then(ViewingKey::orchard_fvk)
                 {
                     note.set_nullifier(note.note().nullifier(fvk));
                 }
@@ -512,14 +512,22 @@ pub(crate) fn scan_transaction(
     ))
 }
 
-fn add_unified_ovk(
+fn add_outgoing_keys(
     sapling_ovks: &mut Vec<(KeyId, sapling_crypto::keys::OutgoingViewingKey)>,
     orchard_ovks: &mut Vec<(KeyId, orchard::keys::OutgoingViewingKey)>,
-    key_id: KeyId,
-    ovk: OutgoingViewingKey,
+    account_id: AccountId,
+    outgoing_keys: &OutgoingKeys,
 ) {
-    sapling_ovks.push((key_id, ovk.into()));
-    orchard_ovks.push((key_id, ovk.into()));
+    for (scope, ovks) in [
+        (Scope::External, &outgoing_keys.external),
+        (Scope::Internal, &outgoing_keys.internal),
+    ] {
+        let key_id = KeyId::from_parts(account_id, scope);
+        for &ovk in ovks {
+            sapling_ovks.push((key_id, ovk.into()));
+            orchard_ovks.push((key_id, ovk.into()));
+        }
+    }
 }
 
 fn scan_incoming_coins<P: consensus::Parameters>(

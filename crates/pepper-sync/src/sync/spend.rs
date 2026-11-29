@@ -7,7 +7,6 @@ use tokio::sync::mpsc;
 
 use incrementalmerkletree::{Hashable, Position};
 use shardtree::{ShardTree, store::ShardStore};
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::{
     ShieldedPool,
@@ -20,6 +19,7 @@ use crate::{
     client::{self, FetchRequest},
     engine::SyncStateOps as _,
     error::SyncError,
+    keys::ViewingKey,
     scan::{DecryptedNoteData, transactions::scan_transactions},
     wallet::{
         NoteInterface, NullifierMap, OutputId, OutputInterface, ScanTarget, WalletBlock,
@@ -53,7 +53,7 @@ pub(super) async fn update_shielded_spends<P, W>(
     consensus_parameters: &P,
     wallet: &mut W,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     scanned_blocks: &BTreeMap<BlockHeight, WalletBlock>,
     additional_nullifier_map: Option<&mut NullifierMap>,
 ) -> Result<SpendTiming, SyncError<W::Error>>
@@ -122,7 +122,7 @@ where
         fetch_request_sender,
         consensus_parameters,
         wallet,
-        ufvks,
+        viewing_keys,
         sapling_spend_scan_targets
             .values()
             .chain(orchard_spend_scan_targets.values())
@@ -161,7 +161,7 @@ async fn scan_spending_transactions<L, P, W>(
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
     consensus_parameters: &P,
     wallet: &mut W,
-    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: &HashMap<AccountId, ViewingKey>,
     scan_targets: L,
     scanned_blocks: &BTreeMap<BlockHeight, WalletBlock>,
 ) -> Result<(), SyncError<W::Error>>
@@ -219,7 +219,7 @@ where
     let spending_transactions = scan_transactions(
         fetch_request_sender,
         consensus_parameters,
-        ufvks,
+        viewing_keys,
         spending_scan_targets,
         DecryptedNoteData::new(),
         &wallet_blocks,

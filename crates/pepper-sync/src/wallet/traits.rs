@@ -10,7 +10,6 @@ use orchard::tree::MerkleHashOrchard;
 use shardtree::ShardTree;
 use shardtree::store::memory::MemoryShardStore;
 use shardtree::store::{Checkpoint, TreeState};
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::{PoolType, ShieldedPool};
@@ -18,6 +17,7 @@ use zip32::AccountId;
 
 use crate::client::FetchRequest;
 use crate::error::{ServerError, SyncError};
+use crate::keys::ViewingKey;
 use crate::keys::transparent::TransparentAddressId;
 use crate::sync::{SHARDTREE_CHECKPOINT_ROLLING_WINDOW_SIZE, ScanRange};
 use crate::wallet::{
@@ -42,10 +42,8 @@ pub trait SyncWallet {
     /// Returns a mutable reference to wallet sync state.
     fn get_sync_state_mut(&mut self) -> Result<&mut SyncState, Self::Error>;
 
-    /// Returns all unified full viewing keys known to this wallet.
-    fn get_unified_full_viewing_keys(
-        &self,
-    ) -> Result<HashMap<AccountId, UnifiedFullViewingKey>, Self::Error>;
+    /// Returns all viewing keys known to this wallet.
+    fn get_viewing_keys(&self) -> Result<HashMap<AccountId, ViewingKey>, Self::Error>;
 
     /// Add orchard address to wallet's unified address list.
     fn add_orchard_address(

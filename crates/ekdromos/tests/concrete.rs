@@ -166,7 +166,7 @@ mod fast {
         let mut recipient = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -221,7 +221,7 @@ mod fast {
         let mut recipient = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -825,7 +825,7 @@ mod fast {
         let mut recipient = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: seed_phrase,
+                    mnemonic: Mnemonic::from_phrase(seed_phrase).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -903,7 +903,7 @@ tmQuMoTTjU3GFfTjrhPiBYihbTVfYmPk5Gr"
         let client_b = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -1045,7 +1045,7 @@ tmQuMoTTjU3GFfTjrhPiBYihbTVfYmPk5Gr"
     }
 }
 mod slow {
-    use ekdromos::config::{Birthday, ChainType, WalletConfig};
+    use ekdromos::config::{Birthday, ChainType, Mnemonic, UnifiedFullViewingKey, WalletConfig};
     use ekdromos::config::{LocalNetwork, REGTEST_NETWORK};
     use ekdromos::lightclient::{Encryption, LightClient};
     use ekdromos::testutils::lightclient::{from_inputs, get_fees_paid_by_client};
@@ -1207,7 +1207,7 @@ mod slow {
         let mut original_recipient = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -1294,7 +1294,11 @@ mod slow {
                 ChainType::Regtest(local_net.activation_heights()),
                 client_builder.server_id.clone(),
                 WalletConfig::Ufvk {
-                    ufvk,
+                    ufvk: UnifiedFullViewingKey::decode(
+                        &ChainType::Regtest(local_net.activation_heights()),
+                        &ufvk,
+                    )
+                    .unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
                 },
@@ -2470,7 +2474,7 @@ TransactionSummary {
         let mut pool_migration_client = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -2523,7 +2527,7 @@ TransactionSummary {
         let mut client = client_builder
             .build_client(
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(1),
                     wallet_settings: default_test_wallet_settings(),
@@ -3210,7 +3214,7 @@ mod send_all {
 mod testnet_test {
     use ekdromos::testutils::vectors::seeds::HOSPITAL_MUSEUM_SEED;
     use ekdromos::{
-        config::{Birthday, ChainType, DEFAULT_INDEXER_URI_TESTNET, WalletConfig},
+        config::{Birthday, ChainType, DEFAULT_INDEXER_URI_TESTNET, Mnemonic, WalletConfig},
         lightclient::{Encryption, LightClient, Unlock, store::FileStore},
         testutils::{default_test_wallet_settings, tempfile::TempDir},
     };
@@ -3236,7 +3240,7 @@ mod testnet_test {
                 ChainType::Testnet,
                 indexer_uri.clone(),
                 WalletConfig::MnemonicPhrase {
-                    mnemonic_phrase: HOSPITAL_MUSEUM_SEED.to_string(),
+                    mnemonic: Mnemonic::from_phrase(HOSPITAL_MUSEUM_SEED).unwrap(),
                     no_of_accounts: 1.try_into().unwrap(),
                     birthday: Birthday::Height(2_000_000),
                     wallet_settings: default_test_wallet_settings(),

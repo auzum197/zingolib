@@ -10,13 +10,13 @@ use zcash_address::unified::{Container as _, Encoding as _, Fvk, Ufvk};
 use zcash_encoding::CompactSize;
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::keys::{
-    AddressGenerationError, DerivationError, Era, ReceiverRequirement, UnifiedAddressRequest,
-    UnifiedFullViewingKey, UnifiedSpendingKey,
+    AddressGenerationError, DerivationError, Era, OutgoingViewingKey, ReceiverRequirement,
+    UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey, UnifiedSpendingKey,
 };
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
-use zip32::{AccountId, DiversifierIndex};
+use zip32::{AccountId, DiversifierIndex, Scope};
 
 use crate::chain::ChainType;
 use crate::serialization::ReadableWriteable;
@@ -61,6 +61,41 @@ impl UnifiedAddressId {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct OutgoingKeys {
+    pub external: Vec<OutgoingViewingKey>,
+    pub internal: Vec<OutgoingViewingKey>,
+}
+
+impl OutgoingKeys {
+    pub fn from_ufvk(ufvk: &UnifiedFullViewingKey) -> Self {
+        let ovks = |scope| {
+            let sapling = ufvk
+                .sapling()
+                .map(|dfvk| OutgoingViewingKey::from(dfvk.to_ovk(scope)));
+            let orchard = ufvk
+                .orchard()
+                .map(|fvk| OutgoingViewingKey::from(fvk.to_ovk(scope)));
+            let transparent = ufvk.transparent().map(|pubkey| {
+                OutgoingViewingKey::from(match scope {
+                    Scope::External => pubkey.external_ovk().as_bytes(),
+                    Scope::Internal => pubkey.internal_ovk().as_bytes(),
+                })
+            });
+
+            [sapling, orchard, transparent]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+        Self {
+            external: ovks(Scope::External),
+            internal: ovks(Scope::Internal),
+        }
+    }
+}
+
 /// In-memory store for wallet spending or viewing keys
 #[derive(Debug)]
 pub enum UnifiedKeyStore {
@@ -68,6 +103,8 @@ pub enum UnifiedKeyStore {
     Spend(Box<UnifiedSpendingKey>),
     /// Wallet with view capability
     View(Box<UnifiedFullViewingKey>),
+    Incoming(Box<UnifiedIncomingViewingKey>),
+    Outgoing(OutgoingKeys),
     /// Wallet with no keys
     Empty,
 }
@@ -120,6 +157,13 @@ impl UnifiedKeyStore {
         Ok(UnifiedKeyStore::View(Box::new(ufvk)))
     }
 
+    pub fn new_from_uivk(chain_type: ChainType, uivk_encoded: &str) -> Result<Self, KeyError> {
+        let uivk = UnifiedIncomingViewingKey::decode(&chain_type, uivk_encoded)
+            .map_err(|_| KeyError::KeyDecodingError)?;
+
+        Ok(UnifiedKeyStore::Incoming(Box::new(uivk)))
+    }
+
     /// Returns true if [`UnifiedKeyStore`] is of `Spend` variant
     #[must_use]
     pub fn is_spending_key(&self) -> bool {
@@ -147,7 +191,16 @@ impl UnifiedKeyStore {
                     None
                 }
             }
-            UnifiedKeyStore::Empty => None,
+            UnifiedKeyStore::Incoming(uivk) => {
+                if uivk.has_orchard() {
+                    Some(ReceiverSelection::orchard_only())
+                } else if uivk.has_sapling() {
+                    Some(ReceiverSelection::sapling_only())
+                } else {
+                    None
+                }
+            }
+            UnifiedKeyStore::Outgoing(_) | UnifiedKeyStore::Empty => None,
         }
     }
 
@@ -159,7 +212,7 @@ impl UnifiedKeyStore {
         unified_address_index: u32,
         receivers: ReceiverSelection,
     ) -> Result<UnifiedAddress, KeyError> {
-        let unified_address = UnifiedFullViewingKey::try_from(self)?.address(
+        let unified_address = UnifiedIncomingViewingKey::try_from(self)?.address(
             DiversifierIndex::from(unified_address_index),
             receivers.try_into()?,
         )?;
@@ -177,7 +230,7 @@ impl UnifiedKeyStore {
         from: u32,
         receivers: ReceiverSelection,
     ) -> Result<(u32, UnifiedAddress), KeyError> {
-        let (unified_address, diversifier_index) = UnifiedFullViewingKey::try_from(self)?
+        let (unified_address, diversifier_index) = UnifiedIncomingViewingKey::try_from(self)?
             .find_address(DiversifierIndex::from(from), receivers.try_into()?)?;
         let unified_address_index = u32::try_from(diversifier_index)
             .map_err(|_| AddressGenerationError::DiversifierSpaceExhausted)?;
@@ -244,6 +297,7 @@ impl ReadableWriteable<ChainType, ChainType> for UnifiedKeyStore {
                 writer.write_u8(KEY_TYPE_VIEW)?;
                 ufvk.write(&mut writer, input)
             }
+            UnifiedKeyStore::Incoming(_) | UnifiedKeyStore::Outgoing(_) => todo!(),
             UnifiedKeyStore::Empty => writer.write_u8(KEY_TYPE_EMPTY),
         }
     }
@@ -404,7 +458,19 @@ impl TryFrom<&UnifiedKeyStore> for UnifiedFullViewingKey {
         match unified_key_store {
             UnifiedKeyStore::Spend(usk) => Ok(usk.to_unified_full_viewing_key()),
             UnifiedKeyStore::View(ufvk) => Ok(*ufvk.clone()),
-            UnifiedKeyStore::Empty => Err(KeyError::NoViewCapability),
+            UnifiedKeyStore::Incoming(_)
+            | UnifiedKeyStore::Outgoing(_)
+            | UnifiedKeyStore::Empty => Err(KeyError::NoViewCapability),
+        }
+    }
+}
+impl TryFrom<&UnifiedKeyStore> for UnifiedIncomingViewingKey {
+    type Error = KeyError;
+    fn try_from(unified_key_store: &UnifiedKeyStore) -> Result<Self, Self::Error> {
+        match unified_key_store {
+            UnifiedKeyStore::Incoming(uivk) => Ok(*uivk.clone()),
+            _ => UnifiedFullViewingKey::try_from(unified_key_store)
+                .map(|ufvk| ufvk.to_unified_incoming_viewing_key()),
         }
     }
 }
@@ -560,6 +626,36 @@ fn key_store_length_past_the_input_is_an_error_not_an_allocation() {
 #[cfg(test)]
 fn test_usk() -> UnifiedSpendingKey {
     UnifiedSpendingKey::from_seed(&ChainType::Mainnet, &[7; 32], AccountId::ZERO).unwrap()
+}
+
+#[test]
+fn outgoing_keys_from_ufvk() {
+    let ufvk = test_usk().to_unified_full_viewing_key();
+    let outgoing_keys = OutgoingKeys::from_ufvk(&ufvk);
+    let bytes =
+        |ovks: &[OutgoingViewingKey]| ovks.iter().map(|ovk| *ovk.as_ref()).collect::<Vec<_>>();
+
+    for (scope, ovks) in [
+        (Scope::External, bytes(&outgoing_keys.external)),
+        (Scope::Internal, bytes(&outgoing_keys.internal)),
+    ] {
+        let transparent = ufvk.transparent().unwrap();
+        assert_eq!(
+            ovks,
+            [
+                ufvk.sapling().unwrap().to_ovk(scope).0,
+                *ufvk.orchard().unwrap().to_ovk(scope).as_ref(),
+                match scope {
+                    Scope::External => transparent.external_ovk().as_bytes(),
+                    Scope::Internal => transparent.internal_ovk().as_bytes(),
+                },
+            ]
+        );
+    }
+    assert_ne!(
+        bytes(&outgoing_keys.external),
+        bytes(&outgoing_keys.internal)
+    );
 }
 
 #[cfg(test)]

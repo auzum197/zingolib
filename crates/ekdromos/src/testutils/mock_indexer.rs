@@ -56,7 +56,7 @@ use zcash_transparent::bundle::{
     Authorized as TransparentAuthorized, Bundle as TransparentBundle, OutPoint, TxIn, TxOut,
 };
 
-use crate::config::{Birthday, ChainType, WalletConfig};
+use crate::config::{Birthday, ChainType, Mnemonic, WalletConfig};
 use crate::lightclient::store::FileStore;
 use crate::lightclient::{Encryption, LightClient};
 use crate::testutils::chain_generics::conduct_chain::ConductChain;
@@ -2290,7 +2290,7 @@ impl MockNet {
             self.chain_type,
             self.indexer_uri.clone(),
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: mnemonic.to_string(),
+                mnemonic: Mnemonic::from_phrase(mnemonic).unwrap(),
                 no_of_accounts: 1.try_into().expect("hard-coded non-zero"),
                 birthday: Birthday::Height(1),
                 wallet_settings: default_test_wallet_settings(),

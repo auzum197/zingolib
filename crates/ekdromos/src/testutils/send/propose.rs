@@ -332,7 +332,7 @@ mod tests {
 
     use super::super::error::ProposeShieldError;
     use crate::{
-        config::{Birthday, ChainType, DEFAULT_INDEXER_URI, WalletConfig},
+        config::{Birthday, ChainType, DEFAULT_INDEXER_URI, Mnemonic, WalletConfig},
         lightclient::{Encryption, LightClient, store::MemoryStore},
         testutils::default_test_wallet_settings,
     };
@@ -343,7 +343,7 @@ mod tests {
             ChainType::Mainnet,
             DEFAULT_INDEXER_URI.parse().unwrap(),
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: seeds::HOSPITAL_MUSEUM_SEED.to_string(),
+                mnemonic: Mnemonic::from_phrase(seeds::HOSPITAL_MUSEUM_SEED).unwrap(),
                 no_of_accounts: 1.try_into().unwrap(),
                 birthday: Birthday::Height(419200),
                 wallet_settings: default_test_wallet_settings(),

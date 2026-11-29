@@ -146,12 +146,10 @@ impl SyncWallet for MockWallet {
         Ok(&mut self.sync_state)
     }
 
-    fn get_unified_full_viewing_keys(
+    fn get_viewing_keys(
         &self,
-    ) -> Result<
-        std::collections::HashMap<zip32::AccountId, zcash_keys::keys::UnifiedFullViewingKey>,
-        Self::Error,
-    > {
+    ) -> Result<std::collections::HashMap<zip32::AccountId, crate::keys::ViewingKey>, Self::Error>
+    {
         todo!()
     }
 

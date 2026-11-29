@@ -14,7 +14,6 @@ use tokio::{
 
 use chain_router::{SourceError, SourceId, chain::CompactBlock};
 use futures::TryStreamExt as _;
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::consensus::{self, BlockHeight};
 use zip32::AccountId;
@@ -25,7 +24,7 @@ use crate::{
     engine::SyncStateOps as _,
     error::{ScanError, ServerError, SyncError},
     events::{SyncEmitter, SyncEvent},
-    keys::transparent::TransparentAddressId,
+    keys::{ViewingKey, transparent::TransparentAddressId},
     scan::get_compact_block_height,
     sync::{self, ScanPriority, ScanRange},
     wallet::{
@@ -73,7 +72,7 @@ pub(crate) struct Scanner<P> {
     scan_results_sender: mpsc::UnboundedSender<(ScanRange, Result<ScanResults, ScanError>)>,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
     consensus_parameters: P,
-    ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: HashMap<AccountId, ViewingKey>,
     events: SyncEmitter,
     last_scan_plan: Vec<ScanRange>,
 }
@@ -86,7 +85,7 @@ where
         consensus_parameters: P,
         scan_results_sender: mpsc::UnboundedSender<(ScanRange, Result<ScanResults, ScanError>)>,
         fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-        ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
+        viewing_keys: HashMap<AccountId, ViewingKey>,
         events: SyncEmitter,
     ) -> Self {
         let workers: Vec<ScanWorker<P>> = Vec::with_capacity(MAX_WORKER_POOLSIZE);
@@ -101,7 +100,7 @@ where
             scan_results_sender,
             fetch_request_sender,
             consensus_parameters,
-            ufvks,
+            viewing_keys,
             events,
             last_scan_plan: Vec::new(),
         }
@@ -191,7 +190,7 @@ where
             self.consensus_parameters.clone(),
             self.scan_results_sender.clone(),
             self.fetch_request_sender.clone(),
-            self.ufvks.clone(),
+            self.viewing_keys.clone(),
             self.events.clone(),
         );
         worker.run(max_batch_outputs, &mut self.tasks, self.wake.clone());
@@ -629,7 +628,7 @@ pub(crate) struct ScanWorker<P> {
     scan_task_sender: Option<mpsc::Sender<ScanTask>>,
     scan_results_sender: mpsc::UnboundedSender<(ScanRange, Result<ScanResults, ScanError>)>,
     fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-    ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
+    viewing_keys: HashMap<AccountId, ViewingKey>,
     events: SyncEmitter,
 }
 
@@ -642,7 +641,7 @@ where
         consensus_parameters: P,
         scan_results_sender: mpsc::UnboundedSender<(ScanRange, Result<ScanResults, ScanError>)>,
         fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
-        ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
+        viewing_keys: HashMap<AccountId, ViewingKey>,
         events: SyncEmitter,
     ) -> Self {
         Self {
@@ -652,7 +651,7 @@ where
             scan_task_sender: None,
             scan_results_sender,
             fetch_request_sender,
-            ufvks,
+            viewing_keys,
             events,
         }
     }
@@ -673,7 +672,7 @@ where
         let scan_results_sender = self.scan_results_sender.clone();
         let fetch_request_sender = self.fetch_request_sender.clone();
         let consensus_parameters = self.consensus_parameters.clone();
-        let ufvks = self.ufvks.clone();
+        let viewing_keys = self.viewing_keys.clone();
         let events = self.events.clone();
 
         tasks.spawn(async move {
@@ -683,7 +682,7 @@ where
                 let scan_fut = scan(
                     fetch_request_sender.clone(),
                     &consensus_parameters,
-                    &ufvks,
+                    &viewing_keys,
                     scan_task,
                     max_batch_outputs,
                 );

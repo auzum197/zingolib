@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use pepper_sync::{
-    keys::transparent::TransparentAddressId,
+    keys::{ViewingKey, transparent::TransparentAddressId},
     wallet::{
         NullifierMap, OutputId, ScanTarget, ShardTrees, SyncState, WalletBlock,
         traits::{
@@ -15,7 +15,11 @@ use zcash_keys::{address::UnifiedAddress, keys::UnifiedFullViewingKey};
 use zcash_protocol::consensus::BlockHeight;
 use zip32::{AccountId, DiversifierIndex};
 
-use super::{LightWallet, error::WalletError, keys::unified::UnifiedAddressId};
+use super::{
+    LightWallet,
+    error::WalletError,
+    keys::unified::{UnifiedAddressId, UnifiedKeyStore},
+};
 
 impl SyncWallet for LightWallet {
     type Error = WalletError;
@@ -32,12 +36,17 @@ impl SyncWallet for LightWallet {
         Ok(&mut self.sync_state)
     }
 
-    fn get_unified_full_viewing_keys(
-        &self,
-    ) -> Result<HashMap<AccountId, UnifiedFullViewingKey>, Self::Error> {
+    fn get_viewing_keys(&self) -> Result<HashMap<AccountId, ViewingKey>, Self::Error> {
         self.unified_key_store
             .iter()
-            .map(|(account_id, key)| Ok((*account_id, UnifiedFullViewingKey::try_from(key)?)))
+            .map(|(account_id, key)| {
+                let viewing_key = match key {
+                    UnifiedKeyStore::Incoming(uivk) => ViewingKey::Incoming(*uivk.clone()),
+                    UnifiedKeyStore::Outgoing(ovks) => ViewingKey::Outgoing(ovks.clone()),
+                    _ => ViewingKey::Full(UnifiedFullViewingKey::try_from(key)?),
+                };
+                Ok((*account_id, viewing_key))
+            })
             .collect()
     }
 
@@ -191,7 +200,7 @@ mod tests {
     use super::*;
     use crate::testutils::vectors::seeds;
     use crate::{
-        config::{Birthday, ChainType, WalletConfig},
+        config::{Birthday, ChainType, Mnemonic, WalletConfig},
         testutils::default_test_wallet_settings,
         wallet::LightWallet,
     };
@@ -202,7 +211,7 @@ mod tests {
         LightWallet::new(
             ChainType::Mainnet,
             WalletConfig::MnemonicPhrase {
-                mnemonic_phrase: seeds::HOSPITAL_MUSEUM_SEED.to_string(),
+                mnemonic: Mnemonic::from_phrase(seeds::HOSPITAL_MUSEUM_SEED).unwrap(),
                 no_of_accounts: 1.try_into().unwrap(),
                 birthday: Birthday::Height(419200),
                 wallet_settings: default_test_wallet_settings(),

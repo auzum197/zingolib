@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ekdromos::config::REGTEST_NETWORK;
-use ekdromos::config::{Birthday, ChainType, WalletConfig, construct_lightwalletd_uri};
+use ekdromos::config::{
+    Birthday, ChainType, UnifiedFullViewingKey, WalletConfig, construct_lightwalletd_uri,
+};
 use ekdromos::data::PollReport;
 use ekdromos::lightclient::error::OpenError;
 use ekdromos::lightclient::save::SaveState;
@@ -338,6 +340,7 @@ impl Backend {
                     ))
                 });
                 let server_uri = self.config.server_uri(network, Some(&server))?;
+                let ufvk = UnifiedFullViewingKey::decode(&chain_type(network), &ufvk)?;
                 let opened = LightClient::create(
                     FileStore::new(self.config.wallet_path(network)),
                     chain_type(network),
