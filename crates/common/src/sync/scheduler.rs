@@ -177,33 +177,6 @@ impl SyncState {
         debug_assert_eq!(self.check_invariants(), Ok(()));
     }
 
-    /// Resets scan ranges to recover from previous sync interruptions.
-    ///
-    /// A range that was previously scanning when sync was last interrupted is set to `FoundNote` to be prioritised for
-    /// scanning.
-    /// A range that was previously refetching nullifiers when sync was last interrupted is set to `ScannedWithoutMapping`
-    /// so the nullifiers can be fetched again.
-    fn reset_scan_ranges(&mut self) {
-        for scan_range in &mut self.scan_ranges {
-            match scan_range.priority() {
-                ScanPriority::Scanning => {
-                    *scan_range = ScanRange::from_parts(
-                        scan_range.block_range().clone(),
-                        ScanPriority::FoundNote,
-                    );
-                }
-                ScanPriority::RefetchingNullifiers => {
-                    *scan_range = ScanRange::from_parts(
-                        scan_range.block_range().clone(),
-                        ScanPriority::ScannedWithoutMapping,
-                    );
-                }
-                _ => {}
-            }
-        }
-        debug_assert_eq!(self.check_invariants(), Ok(()));
-    }
-
     /// Punches in the chain tip block range with `ScanPriority::ChainTip`.
     ///
     /// Determines the chain tip block range by finding the lowest start height of the latest incomplete shard for each
@@ -434,6 +407,27 @@ impl SyncStateOps for SyncState {
     fn remove_scanned_scan_targets(&mut self, fully_scanned_height: BlockHeight) {
         self.scan_targets
             .retain(|scan_target| scan_target.block_height > fully_scanned_height);
+    }
+
+    fn reset_scan_ranges(&mut self) {
+        for scan_range in &mut self.scan_ranges {
+            match scan_range.priority() {
+                ScanPriority::Scanning => {
+                    *scan_range = ScanRange::from_parts(
+                        scan_range.block_range().clone(),
+                        ScanPriority::FoundNote,
+                    );
+                }
+                ScanPriority::RefetchingNullifiers => {
+                    *scan_range = ScanRange::from_parts(
+                        scan_range.block_range().clone(),
+                        ScanPriority::ScannedWithoutMapping,
+                    );
+                }
+                _ => {}
+            }
+        }
+        debug_assert_eq!(self.check_invariants(), Ok(()));
     }
 
     fn update_scan_ranges(

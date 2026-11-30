@@ -365,6 +365,14 @@ pub trait SyncStateOps: sealed::Sealed {
     /// Drops scan targets at or below `fully_scanned_height`, which have all been scanned.
     fn remove_scanned_scan_targets(&mut self, fully_scanned_height: BlockHeight);
 
+    /// Returns each range that is in work to a priority that the scheduler selects again.
+    ///
+    /// A range that was scanning is set to `FoundNote` to be prioritised for scanning.
+    /// A range that was refetching nullifiers is set to `ScannedWithoutMapping` so the nullifiers are fetched again.
+    /// Used when the work on these ranges stopped before its results were committed: at the start of a session, and
+    /// when a re-org stops the scanner during one.
+    fn reset_scan_ranges(&mut self);
+
     /// Plans the scan ranges at the start of a sync session.
     ///
     /// Recovers from an interrupted session, extends the ranges to `chain_height`, prioritises scan targets and the

@@ -8,7 +8,10 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{RwLock, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use chain_router::{SourceSet, WalletIdentifier, chain::RawTransaction};
+use chain_router::{
+    SourceSet, WalletIdentifier,
+    chain::{BlockId, RawTransaction},
+};
 use futures::TryStreamExt as _;
 use incrementalmerkletree::{Marking, Retention};
 use orchard::tree::MerkleHashOrchard;
@@ -213,21 +216,16 @@ where
 
     tracing::info!("Starting sync...");
 
-    let (fetch_request_sender, fetch_request_receiver) = mpsc::unbounded_channel();
-    let fetcher_handle = tokio::spawn(client::fetch::fetch(
-        fetch_request_receiver,
-        sources.clone(),
-        policy,
-    ));
+    let (mut fetch_request_sender, mut fetcher_handle) = create_fetcher(&sources, policy);
 
     let (mempool_transaction_sender, mut mempool_transaction_receiver) = mpsc::channel(100);
     let shutdown_mempool = CancellationToken::new();
     let mempool_shutdown = shutdown_mempool.clone();
     let (termination_sender, termination_receiver) = mpsc::unbounded_channel();
-    let tip_sources = sources.clone();
+    let mempool_sources = sources.clone();
     let mempool_handle = tokio::spawn(async move {
         mempool_monitor(
-            sources,
+            mempool_sources,
             policy,
             mempool_transaction_sender,
             termination_sender,
@@ -238,11 +236,35 @@ where
 
     let mut wallet_guard = wallet.write().await;
 
-    let chain_tip = client::get_chain_tip(fetch_request_sender.clone()).await?;
+    let mut intervals = tip::REPETITION_INTERVALS.iter();
+    let chain_tip = loop {
+        let chain_tip = client::get_chain_tip(fetch_request_sender.clone()).await?;
+        if chain_tip.height == 0.into() {
+            return Err(SyncError::ServerError(ServerError::GenesisBlockOnly));
+        }
+        let wallet_height =
+            match accept_source_tip(&mut *wallet_guard, fetch_request_sender.clone(), chain_tip)
+                .await?
+            {
+                TipAcceptance::Accepted => break chain_tip,
+                TipAcceptance::Reverted(reverted_to) => {
+                    events.emit(SyncEvent::Reorg { reverted_to });
+                    break chain_tip;
+                }
+                TipAcceptance::Behind { wallet_height } => wallet_height,
+            };
+        let Some(interval) = intervals.next() else {
+            return Err(ServerError::SourceBehind {
+                wallet_height: u32::from(wallet_height),
+                source_height: u32::from(chain_tip.height),
+            }
+            .into());
+        };
+        drop(wallet_guard);
+        tokio::time::sleep(*interval).await;
+        wallet_guard = wallet.write().await;
+    };
     let chain_height = chain_tip.height;
-    if chain_height == 0.into() {
-        return Err(SyncError::ServerError(ServerError::GenesisBlockOnly));
-    }
     let last_known_chain_height =
         checked_wallet_height(&mut *wallet_guard, chain_height, consensus_parameters)?;
 
@@ -334,28 +356,28 @@ where
         ranges: initial_scan_plan.clone(),
     });
     events.emit(SyncEvent::TipMoved { to: chain_height });
+    let (reported_block_sender, mut reported_block_receiver) = mpsc::unbounded_channel();
     let tip_follower = tokio::spawn(tip::follow_tip(
-        tip_sources,
+        sources.clone(),
         policy,
         tip::ChainTip::new(chain_tip),
         termination_receiver,
+        reported_block_sender,
         events.clone(),
         shutdown_mempool.clone(),
     ));
 
     drop(wallet_guard);
 
-    let (scan_results_sender, mut scan_results_receiver) = mpsc::unbounded_channel();
-    let mut scanner = Scanner::new(
-        consensus_parameters.clone(),
-        scan_results_sender,
-        fetch_request_sender.clone(),
-        ufvks.clone(),
-        events.clone(),
+    let (mut scanner, mut scan_results_receiver) = create_scanner(
+        consensus_parameters,
+        &fetch_request_sender,
+        &ufvks,
+        &events,
+        config.performance_level,
     );
     scanner.set_scan_plan(initial_scan_plan);
-    scanner.launch(config.performance_level);
-    let scanner_wake = scanner.wake.clone();
+    let mut scanner_wake = scanner.wake.clone();
 
     // TODO: implement an option for continuous scanning where it doesnt exit when complete
 
@@ -401,6 +423,41 @@ where
                     raw_transaction,
                 )
                 .await?;
+            }
+
+            Some(reported) = reported_block_receiver.recv() => {
+                let mut wallet_guard = wallet.write().await;
+                let Some(reverted_to) = revert_to_reported_chain(
+                    &mut *wallet_guard,
+                    reported,
+                    last_known_chain_height,
+                )?
+                else {
+                    continue;
+                };
+                fetcher_handle.abort();
+                (fetch_request_sender, fetcher_handle) = create_fetcher(&sources, policy);
+                let (new_scanner, new_scan_results_receiver) = create_scanner(
+                    consensus_parameters,
+                    &fetch_request_sender,
+                    &ufvks,
+                    &events,
+                    config.performance_level,
+                );
+                std::mem::replace(&mut scanner, new_scanner).terminate().await;
+                scan_results_receiver = new_scan_results_receiver;
+                scanner_wake = scanner.wake.clone();
+
+                state::set_initial_state(
+                    consensus_parameters,
+                    fetch_request_sender.clone(),
+                    &mut *wallet_guard,
+                    reported.height,
+                )
+                .await?;
+                wallet_guard.set_save_flag().map_err(SyncError::WalletError)?;
+                drop(wallet_guard);
+                events.emit(SyncEvent::Reorg { reverted_to });
             }
 
             _ = sync_mode_changes.changed() => {
@@ -529,6 +586,178 @@ where
     Ok(build_sync_result(sync_status, &initial_sync_state))
 }
 
+/// Starts the task that serves the fetch requests, and returns the sender of the requests with the task.
+fn create_fetcher(
+    sources: &Arc<SourceSet>,
+    policy: Policy,
+) -> (
+    mpsc::UnboundedSender<FetchRequest>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (fetch_request_sender, fetch_request_receiver) = mpsc::unbounded_channel();
+    let fetcher_handle = tokio::spawn(client::fetch::fetch(
+        fetch_request_receiver,
+        sources.clone(),
+        policy,
+    ));
+
+    (fetch_request_sender, fetcher_handle)
+}
+
+type ScanResultsReceiver = mpsc::UnboundedReceiver<(ScanRange, Result<ScanResults, ScanError>)>;
+
+/// Starts a scanner, which verifies first, and returns it with the receiver of its scan results.
+fn create_scanner<P>(
+    consensus_parameters: &P,
+    fetch_request_sender: &mpsc::UnboundedSender<FetchRequest>,
+    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    events: &SyncEmitter,
+    performance_level: PerformanceLevel,
+) -> (Scanner<P>, ScanResultsReceiver)
+where
+    P: consensus::Parameters + Sync + Send + 'static,
+{
+    let (scan_results_sender, scan_results_receiver) = mpsc::unbounded_channel();
+    let mut scanner = Scanner::new(
+        consensus_parameters.clone(),
+        scan_results_sender,
+        fetch_request_sender.clone(),
+        ufvks.clone(),
+        events.clone(),
+    );
+    scanner.launch(performance_level);
+
+    (scanner, scan_results_receiver)
+}
+
+/// What the wallet does with the tip of a source at the start of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TipAcceptance {
+    /// The run can use the tip.
+    Accepted,
+    /// The source has a different chain. The wallet data above this height was removed, and the run can use the tip.
+    Reverted(BlockHeight),
+    /// The source has the chain of the wallet with fewer blocks, so the run cannot reach the wallet height.
+    Behind {
+        /// Last known chain height of the wallet.
+        wallet_height: BlockHeight,
+    },
+}
+
+/// Compares the tip of a source with the wallet when the tip is at or below the wallet height.
+///
+/// The comparison is at the highest block that the wallet holds at or below the tip. A different hash there is a
+/// re-org, see [`revert_to_reported_chain`]. The same hash below the wallet height is a source that is behind. A lower
+/// height alone removes no wallet data.
+async fn accept_source_tip<W>(
+    wallet: &mut W,
+    fetch_request_sender: mpsc::UnboundedSender<FetchRequest>,
+    chain_tip: BlockId,
+) -> Result<TipAcceptance, SyncError<W::Error>>
+where
+    W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
+{
+    let Some(wallet_height) = wallet
+        .get_sync_state()
+        .map_err(SyncError::WalletError)?
+        .last_known_chain_height()
+        .filter(|wallet_height| *wallet_height >= chain_tip.height)
+    else {
+        return Ok(TipAcceptance::Accepted);
+    };
+    if wallet_height - chain_tip.height >= MAX_REORG_ALLOWANCE {
+        return Err(SyncError::ChainError(
+            u32::from(wallet_height),
+            MAX_REORG_ALLOWANCE,
+            u32::from(chain_tip.height),
+        ));
+    }
+    let without_comparison = if wallet_height == chain_tip.height {
+        TipAcceptance::Accepted
+    } else {
+        TipAcceptance::Behind { wallet_height }
+    };
+
+    let Some(common_height) = wallet
+        .get_wallet_blocks_mut()
+        .map_err(SyncError::WalletError)?
+        .range(..=chain_tip.height)
+        .next_back()
+        .map(|(height, _)| *height)
+    else {
+        return Ok(without_comparison);
+    };
+    let source_block = if common_height == chain_tip.height && chain_tip.hash.is_some() {
+        chain_tip
+    } else if wallet_height == chain_tip.height {
+        return Ok(without_comparison);
+    } else {
+        let block = client::get_compact_block(fetch_request_sender, common_height).await?;
+        BlockId {
+            height: common_height,
+            hash: Some(block.hash),
+        }
+    };
+
+    Ok(
+        revert_to_reported_chain(wallet, source_block, wallet_height)?
+            .map_or(without_comparison, TipAcceptance::Reverted),
+    )
+}
+
+/// Compares a block that a source reported as its tip with the wallet block at the same height.
+///
+/// A different hash means that the source has a different chain from that height, and no blocks above it. The
+/// wallet data and the scan ranges above that height are removed, the blocks below it are set to `Verify`, and the
+/// ranges in work are reset. The caller must then stop the scan tasks in work.
+/// Returns the height that the wallet data was truncated to, or `None` if the wallet does not hold the block or holds
+/// the same block.
+/// `previous_chain_height` limits the depth as in [`process_scan_results`].
+fn revert_to_reported_chain<W>(
+    wallet: &mut W,
+    reported: BlockId,
+    previous_chain_height: BlockHeight,
+) -> Result<Option<BlockHeight>, SyncError<W::Error>>
+where
+    W: SyncWallet + SyncBlocks + SyncTransactions + SyncNullifiers + SyncOutPoints + SyncShardTrees,
+{
+    let Some(reported_hash) = reported.hash else {
+        return Ok(None);
+    };
+    if !wallet
+        .get_wallet_block(reported.height)
+        .is_ok_and(|block| block.block_hash() != reported_hash)
+    {
+        return Ok(None);
+    }
+    tracing::info!("Re-org detected.");
+
+    let mut sync_state = wallet
+        .get_sync_state()
+        .map_err(SyncError::WalletError)?
+        .clone();
+    sync_state.truncate_scan_ranges(reported.height);
+    sync_state.reset_scan_ranges();
+    let verify_start = sync_state
+        .set_verify_scan_range(reported.height, VerifyEnd::VerifyHighest)
+        .block_range()
+        .start;
+    sync_state.merge_scan_ranges(ScanPriority::Verify);
+
+    if previous_chain_height - verify_start > MAX_REORG_ALLOWANCE {
+        clear_wallet_data(wallet)?;
+
+        return Err(ServerError::ChainVerificationError.into());
+    }
+
+    truncate_wallet_data(wallet, verify_start - 1)?;
+    *wallet
+        .get_sync_state_mut()
+        .map_err(SyncError::WalletError)? = sync_state;
+
+    Ok(Some(verify_start - 1))
+}
+
 /// The wallet identifiers that sync sends to a source.
 fn needed_identifiers(config: &SyncConfig) -> Vec<WalletIdentifier> {
     let scopes = &config.transparent_address_discovery.scopes;
@@ -565,6 +794,7 @@ fn build_sync_result(sync_status: SyncStatus, initial_sync_state: &InitialSyncSt
 
 /// This ensures that the wallet height used to calculate the lower bound for scan range creation is valid.
 /// The comparison takes two heights and uses two bounds to select the correct height.
+/// [`accept_source_tip`] runs first, so a last known chain height is never above `chain_height` here.
 ///
 /// The heights are:
 ///
@@ -589,26 +819,6 @@ where
 {
     let sync_state = wallet.get_sync_state().map_err(SyncError::WalletError)?;
     if let Some(last_known_chain_height) = sync_state.last_known_chain_height() {
-        if last_known_chain_height > chain_height {
-            if last_known_chain_height - chain_height >= MAX_REORG_ALLOWANCE {
-                // There's a human attention requiring problem, the wallet supplied
-                // last_known_chain_height is more than MAX_REORG_ALLOWANCE **above**
-                // the proxy's reported height.
-                return Err(SyncError::ChainError(
-                    u32::from(last_known_chain_height),
-                    MAX_REORG_ALLOWANCE,
-                    u32::from(chain_height),
-                ));
-            }
-            // The wallet reported height is above the current proxy height
-            // reset to the proxy height.
-            truncate_wallet_data(wallet, chain_height)?;
-            wallet
-                .get_sync_state_mut()
-                .map_err(SyncError::WalletError)?
-                .truncate_scan_ranges(chain_height);
-            return Ok(chain_height);
-        }
         // The last wallet reported height is equal or below the proxy height.
         Ok(last_known_chain_height)
     } else {
@@ -2398,6 +2608,352 @@ mod test {
                 event => panic!("expected TxDiscovered, found {event:?}"),
             }
         }
+
+        mod reported_tip {
+            use std::sync::Arc;
+
+            use chain_router::chain::{BlockId, CompactBlock};
+            use chain_router::{
+                BoxFuture, ChainSource, Integrity, Request, Response, SourceError, SourceInfo,
+                SourceSet, TransportInfo,
+            };
+
+            use crate::client::Policy;
+            use crate::error::{ServerError, SyncError};
+            use crate::mocks::MockWallet;
+            use crate::sync::{
+                TipAcceptance, accept_source_tip, create_fetcher, revert_to_reported_chain,
+            };
+            use crate::wallet::traits::{SyncBlocks as _, SyncWallet as _};
+
+            use super::*;
+
+            const TIP: u32 = 40;
+
+            fn range(start: u32, end: u32, priority: ScanPriority) -> ScanRange {
+                ScanRange::from_parts(
+                    BlockHeight::from_u32(start)..BlockHeight::from_u32(end),
+                    priority,
+                )
+            }
+
+            /// The block that the wallet of [`scanned_wallet`] holds at `height`.
+            fn wallet_chain_block(height: u32) -> BlockId {
+                BlockId {
+                    height: BlockHeight::from_u32(height),
+                    hash: Some(BlockHash([height as u8; 32])),
+                }
+            }
+
+            fn other_chain_block(height: u32) -> BlockId {
+                BlockId {
+                    height: BlockHeight::from_u32(height),
+                    hash: Some(BlockHash([0xff; 32])),
+                }
+            }
+
+            /// A wallet that scanned blocks 1 to [`TIP`], with the tree data and checkpoints of a real scan.
+            async fn scanned_wallet() -> MockWallet {
+                let range_end = TIP + 1;
+                let scan_range = range(1, range_end, ScanPriority::Scanning);
+                let mut wallet = MockWalletBuilder::new()
+                    .sync_state(SyncState::new_for_test(vec![scan_range.clone()]))
+                    .create_mock_wallet();
+                let leaves = || synthetic_orchard_leaves(TIP, TIP, &[]);
+                let scan_results = ScanResults {
+                    nullifiers: NullifierMap::new(),
+                    outpoints: BTreeMap::new(),
+                    scanned_blocks: (1..range_end).map(checkpoint_wallet_block).collect(),
+                    wallet_transactions: HashMap::new(),
+                    sapling_located_trees: build_located_trees(
+                        Position::from(0),
+                        synthetic_sapling_leaves(TIP, TIP, &[]),
+                        4096,
+                    ),
+                    orchard_located_trees: build_located_trees(Position::from(0), leaves(), 4096),
+                    ironwood_located_trees: build_located_trees(Position::from(0), leaves(), 4096),
+                    chain_height: BlockHeight::from_u32(TIP),
+                    fetch_duration: Duration::ZERO,
+                    decryption_duration: Duration::ZERO,
+                    tree_duration: Duration::ZERO,
+                };
+                let (fetch_request_sender, _fetch_request_receiver) = mpsc::unbounded_channel();
+                process_scan_results(
+                    &LOCAL_NETWORK,
+                    &mut wallet,
+                    fetch_request_sender,
+                    &HashMap::new(),
+                    scan_range,
+                    Ok(scan_results),
+                    BlockHeight::from_u32(1),
+                    PerformanceLevel::High,
+                    &mut false,
+                )
+                .await
+                .unwrap();
+
+                wallet
+            }
+
+            fn revert(wallet: &mut MockWallet, reported: BlockId) -> Option<u32> {
+                revert_to_reported_chain(wallet, reported, BlockHeight::from_u32(TIP))
+                    .unwrap()
+                    .map(u32::from)
+            }
+
+            fn highest_block(wallet: &mut MockWallet) -> u32 {
+                let (height, _) = wallet
+                    .get_wallet_blocks_mut()
+                    .unwrap()
+                    .last_key_value()
+                    .unwrap();
+                u32::from(*height)
+            }
+
+            fn highest_orchard_checkpoint(wallet: &mut MockWallet) -> Option<u32> {
+                wallet
+                    .get_shard_trees_mut()
+                    .unwrap()
+                    .orchard
+                    .store()
+                    .max_checkpoint_id()
+                    .unwrap()
+                    .map(u32::from)
+            }
+
+            #[tokio::test]
+            async fn block_of_the_wallet_chain_changes_nothing() {
+                let mut wallet = scanned_wallet().await;
+
+                for height in [TIP, TIP - 5] {
+                    assert_eq!(revert(&mut wallet, wallet_chain_block(height)), None);
+                }
+                assert_eq!(
+                    wallet.get_sync_state().unwrap().scan_ranges(),
+                    [range(1, TIP + 1, ScanPriority::Scanned)]
+                );
+                assert_eq!(highest_block(&mut wallet), TIP);
+            }
+
+            #[tokio::test]
+            async fn block_that_the_wallet_does_not_hold_or_without_a_hash_changes_nothing() {
+                let mut wallet = scanned_wallet().await;
+                let without_hash = BlockId {
+                    hash: None,
+                    ..other_chain_block(TIP)
+                };
+
+                assert_eq!(revert(&mut wallet, other_chain_block(TIP + 5)), None);
+                assert_eq!(revert(&mut wallet, without_hash), None);
+                assert_eq!(highest_block(&mut wallet), TIP);
+            }
+
+            #[tokio::test]
+            async fn different_block_at_the_tip_removes_the_top_blocks_for_verification() {
+                let mut wallet = scanned_wallet().await;
+
+                assert_eq!(revert(&mut wallet, other_chain_block(TIP)), Some(30));
+
+                assert_eq!(
+                    wallet.get_sync_state().unwrap().scan_ranges(),
+                    [
+                        range(1, 31, ScanPriority::Scanned),
+                        range(31, 41, ScanPriority::Verify)
+                    ]
+                );
+                assert_eq!(highest_block(&mut wallet), 30);
+                assert_eq!(highest_orchard_checkpoint(&mut wallet), Some(30));
+            }
+
+            #[tokio::test]
+            async fn different_block_below_the_tip_also_removes_the_ranges_above_it() {
+                let mut wallet = scanned_wallet().await;
+
+                assert_eq!(revert(&mut wallet, other_chain_block(35)), Some(25));
+
+                assert_eq!(
+                    wallet.get_sync_state().unwrap().scan_ranges(),
+                    [
+                        range(1, 26, ScanPriority::Scanned),
+                        range(26, 36, ScanPriority::Verify)
+                    ]
+                );
+                assert_eq!(highest_block(&mut wallet), 25);
+                assert_eq!(highest_orchard_checkpoint(&mut wallet), Some(25));
+            }
+
+            #[tokio::test]
+            async fn ranges_in_work_are_reset() {
+                let mut wallet = scanned_wallet().await;
+                *wallet.get_sync_state_mut().unwrap() = SyncState::new_for_test(vec![
+                    range(1, 11, ScanPriority::Scanned),
+                    range(11, 21, ScanPriority::RefetchingNullifiers),
+                    range(21, 31, ScanPriority::Scanning),
+                    range(31, 41, ScanPriority::Scanned),
+                    range(41, 51, ScanPriority::Scanning),
+                ]);
+
+                assert_eq!(revert(&mut wallet, other_chain_block(TIP)), Some(30));
+
+                assert_eq!(
+                    wallet.get_sync_state().unwrap().scan_ranges(),
+                    [
+                        range(1, 11, ScanPriority::Scanned),
+                        range(11, 21, ScanPriority::ScannedWithoutMapping),
+                        range(21, 31, ScanPriority::FoundNote),
+                        range(31, 41, ScanPriority::Verify),
+                    ]
+                );
+            }
+
+            async fn accept(wallet: &mut MockWallet, chain_tip: BlockId) -> TipAcceptance {
+                let (fetch_request_sender, _fetch_request_receiver) = mpsc::unbounded_channel();
+                accept_source_tip(wallet, fetch_request_sender, chain_tip)
+                    .await
+                    .unwrap()
+            }
+
+            #[tokio::test]
+            async fn source_behind_on_the_wallet_chain_removes_no_data() {
+                let mut wallet = scanned_wallet().await;
+
+                assert_eq!(
+                    accept(&mut wallet, wallet_chain_block(TIP - 5)).await,
+                    TipAcceptance::Behind {
+                        wallet_height: BlockHeight::from_u32(TIP)
+                    }
+                );
+
+                assert_eq!(
+                    wallet.get_sync_state().unwrap().scan_ranges(),
+                    [range(1, TIP + 1, ScanPriority::Scanned)]
+                );
+                assert_eq!(highest_block(&mut wallet), TIP);
+                assert_eq!(highest_orchard_checkpoint(&mut wallet), Some(TIP));
+            }
+
+            #[tokio::test]
+            async fn source_below_the_wallet_height_on_a_different_chain_is_reverted() {
+                let mut wallet = scanned_wallet().await;
+
+                assert_eq!(
+                    accept(&mut wallet, other_chain_block(35)).await,
+                    TipAcceptance::Reverted(BlockHeight::from_u32(25))
+                );
+                assert_eq!(highest_block(&mut wallet), 25);
+            }
+
+            struct BlockSource {
+                info: SourceInfo,
+                hash: BlockHash,
+            }
+
+            impl ChainSource for BlockSource {
+                fn info(&self) -> &SourceInfo {
+                    &self.info
+                }
+
+                fn execute(
+                    &self,
+                    request: Request,
+                ) -> BoxFuture<'_, Result<Response, SourceError>> {
+                    Box::pin(async move {
+                        let Request::Block(height) = request else {
+                            return Err(SourceError::Unsupported(format!("{request:?}")));
+                        };
+                        Ok(Response::Block(CompactBlock {
+                            height,
+                            hash: self.hash,
+                            prev_hash: BlockHash([0; 32]),
+                            time: 0,
+                            transactions: Vec::new(),
+                            tree_sizes: None,
+                        }))
+                    })
+                }
+            }
+
+            /// The acceptance of a tip of height 35 with no hash, from a source whose block 35 has `hash`.
+            async fn accept_tip_without_hash(
+                wallet: &mut MockWallet,
+                hash: BlockHash,
+            ) -> TipAcceptance {
+                let source = BlockSource {
+                    info: SourceInfo::new("blocks", Integrity::Assumed, TransportInfo::direct()),
+                    hash,
+                };
+                let (fetch_request_sender, _fetcher) =
+                    create_fetcher(&Arc::new(SourceSet::single(source)), Policy::Auto);
+                let chain_tip = BlockId {
+                    height: BlockHeight::from_u32(35),
+                    hash: None,
+                };
+
+                accept_source_tip(wallet, fetch_request_sender, chain_tip)
+                    .await
+                    .unwrap()
+            }
+
+            #[tokio::test]
+            async fn tip_without_a_hash_is_compared_through_the_block_of_the_source() {
+                let mut wallet = scanned_wallet().await;
+                let wallet_chain_hash = wallet_chain_block(35).hash.unwrap();
+                let other_chain_hash = other_chain_block(35).hash.unwrap();
+
+                assert_eq!(
+                    accept_tip_without_hash(&mut wallet, wallet_chain_hash).await,
+                    TipAcceptance::Behind {
+                        wallet_height: BlockHeight::from_u32(TIP)
+                    }
+                );
+                assert_eq!(
+                    accept_tip_without_hash(&mut wallet, other_chain_hash).await,
+                    TipAcceptance::Reverted(BlockHeight::from_u32(25))
+                );
+            }
+
+            #[tokio::test]
+            async fn source_below_the_reorg_allowance_is_a_chain_error() {
+                let mut wallet = scanned_wallet().await;
+                let wallet_height = TIP + MAX_REORG_ALLOWANCE;
+                *wallet.get_sync_state_mut().unwrap() = SyncState::new_for_test(vec![range(
+                    1,
+                    wallet_height + 1,
+                    ScanPriority::Scanned,
+                )]);
+                let (fetch_request_sender, _fetch_request_receiver) = mpsc::unbounded_channel();
+
+                let acceptance =
+                    accept_source_tip(&mut wallet, fetch_request_sender, wallet_chain_block(TIP))
+                        .await;
+
+                assert!(matches!(
+                    acceptance,
+                    Err(SyncError::ChainError(wallet, allowance, source))
+                        if (wallet, allowance, source) == (wallet_height, MAX_REORG_ALLOWANCE, TIP)
+                ));
+                assert_eq!(highest_block(&mut wallet), TIP);
+            }
+
+            #[tokio::test]
+            async fn different_block_below_the_reorg_allowance_clears_the_wallet() {
+                let mut wallet = scanned_wallet().await;
+                let previous_chain_height = BlockHeight::from_u32(TIP + MAX_REORG_ALLOWANCE);
+
+                let reverted = revert_to_reported_chain(
+                    &mut wallet,
+                    other_chain_block(TIP),
+                    previous_chain_height,
+                );
+
+                assert!(matches!(
+                    reverted,
+                    Err(SyncError::ServerError(ServerError::ChainVerificationError))
+                ));
+                assert!(wallet.get_wallet_blocks_mut().unwrap().is_empty());
+                assert!(wallet.get_sync_state().unwrap().scan_ranges().is_empty());
+            }
+        }
     }
 
     mod checked_height_validation {
@@ -2438,62 +2994,6 @@ mod test {
             ));
         }
 
-        mod last_known_chain_height {
-            use crate::{
-                sync::{MAX_REORG_ALLOWANCE, ScanRange},
-                wallet::SyncState,
-            };
-            const DEFAULT_START_HEIGHT: BlockHeight = BlockHeight::from_u32(1);
-            const _DEFAULT_LAST_KNOWN_HEIGHT: BlockHeight = BlockHeight::from_u32(102);
-            const DEFAULT_CHAIN_HEIGHT: BlockHeight = BlockHeight::from_u32(110);
-
-            use super::*;
-            #[tokio::test]
-            async fn above_allowance() {
-                // the scan range ends one above the last known chain height, which sits the whole
-                // allowance above the chain height
-                let last_known_height = DEFAULT_CHAIN_HEIGHT + MAX_REORG_ALLOWANCE + 1;
-                let lkch = vec![ScanRange::from_parts(
-                    DEFAULT_START_HEIGHT..last_known_height,
-                    crate::sync::ScanPriority::Scanned,
-                )];
-                let state = SyncState::new_for_test(lkch);
-                let builder = crate::mocks::MockWalletBuilder::new();
-                let mut test_wallet = builder.sync_state(state).create_mock_wallet();
-                let res =
-                    checked_wallet_height(&mut test_wallet, DEFAULT_CHAIN_HEIGHT, &LOCAL_NETWORK);
-                if let Err(e) = res {
-                    assert_eq!(
-                        e.to_string(),
-                        format!(
-                            "wallet height {} is more than {} blocks ahead of best chain height {}",
-                            last_known_height - 1,
-                            MAX_REORG_ALLOWANCE,
-                            DEFAULT_CHAIN_HEIGHT
-                        )
-                    );
-                } else {
-                    panic!()
-                }
-            }
-            #[tokio::test]
-            async fn above_chain_height_below_allowance() {
-                let lkch = vec![ScanRange::from_parts(
-                    BlockHeight::from_u32(6)..BlockHeight::from_u32(10),
-                    crate::sync::ScanPriority::Scanned,
-                )];
-                let state = SyncState::new_for_test(lkch);
-                let builder = crate::mocks::MockWalletBuilder::new();
-                let mut test_wallet = builder.sync_state(state).create_mock_wallet();
-                let chain_height = BlockHeight::from_u32(4);
-                // This will trigger a call to truncate_wallet_data with
-                // chain_height and start_height inferred from the wallet.
-                // chain_height is below the wallet birthday which hits the Less cmp
-                // match
-                let res = checked_wallet_height(&mut test_wallet, chain_height, &LOCAL_NETWORK);
-                assert_eq!(res.unwrap(), BlockHeight::from_u32(4));
-            }
-        }
         mod no_last_known_chain_height {
             use super::*;
             #[tokio::test]

@@ -504,6 +504,9 @@ pub struct MockChain {
     pub rules: Rules,
     /// The queued RPC faults.
     pub faults: Faults,
+    /// The number of blocks that `GetLatestBlock` is behind the tip. The other calls serve all blocks, as an
+    /// indexer does whose tip call is some seconds behind.
+    pub latest_block_lag: u32,
     /// Raw transactions delivered but still in the validator's
     /// download/verification queue: present enough to reject a
     /// resubmission ("already queued for download"), not yet in the
@@ -964,6 +967,7 @@ impl MockChain {
             spent_outpoints: HashSet::new(),
             rules: Rules::STRICT,
             faults: Faults::default(),
+            latest_block_lag: 0,
             download_queue: Vec::new(),
             lose_next_send_response: None,
             queued_rejections_before_promotion: 0,
@@ -1511,12 +1515,6 @@ impl MockChain {
             ironwood_tree,
         })
     }
-
-    fn tip_hash(&self) -> Vec<u8> {
-        self.blocks
-            .last()
-            .map_or_else(|| fabricated_block_hash(0), |block| block.hash.clone())
-    }
 }
 
 fn check_fee(
@@ -1687,9 +1685,14 @@ impl CompactTxStreamer for MockIndexerService {
     ) -> Result<Response<BlockId>, Status> {
         self.fault_for(Rpc::LatestBlock).await?;
         let chain = self.chain.read().await;
+        let height = chain.tip().saturating_sub(chain.latest_block_lag);
+        let hash = (height as usize).checked_sub(1).map_or_else(
+            || fabricated_block_hash(0),
+            |index| chain.blocks[index].hash.clone(),
+        );
         Ok(Response::new(BlockId {
-            height: u64::from(chain.tip()),
-            hash: chain.tip_hash(),
+            height: u64::from(height),
+            hash,
         }))
     }
 

@@ -87,6 +87,8 @@ impl ServerError {
             // Internal channel issue — retry may help after restart.
             ServerError::FetcherDropped => true,
 
+            ServerError::SourceBehind { .. } => true,
+
             // gRPC request failure — the server may be down or overloaded.
             // Switch to a different server rather than retrying the same one.
             ServerError::RequestFailed(_) => false,
@@ -149,7 +151,9 @@ impl ServerError {
     pub fn recovery_recommendation(&self) -> SyncRecoveryObservables {
         match self {
             // Internal channel issue — same server may work after restart.
-            ServerError::FetcherDropped => SyncRecoveryObservables::MaybeRecoverableServer,
+            ServerError::FetcherDropped | ServerError::SourceBehind { .. } => {
+                SyncRecoveryObservables::MaybeRecoverableServer
+            }
             // gRPC request failure or bad data — try a different server.
             ServerError::RequestFailed(_)
             | ServerError::InvalidTransaction(_)
@@ -292,6 +296,16 @@ pub enum ServerError {
     /// Server reports only the genesis block exists.
     #[error("server reports only the genesis block exists.")]
     GenesisBlockOnly,
+    /// The server has the chain of the wallet with fewer blocks.
+    #[error(
+        "server is at height {source_height}, behind the wallet height {wallet_height}, on the same chain."
+    )]
+    SourceBehind {
+        /// Last known chain height of the wallet.
+        wallet_height: u32,
+        /// Height of the server's chain tip.
+        source_height: u32,
+    },
     /// The note commitments in a block range do not lead to the tree state at its end.
     #[error(
         "the {pool} note commitments in blocks {start} to {end} do not lead to the tree state at {end}."
@@ -394,6 +408,19 @@ mod tests {
             #[test]
             fn genesis_block_only() {
                 assert!(!ServerError::GenesisBlockOnly.recommend_same_server());
+            }
+
+            #[test]
+            fn source_behind() {
+                let behind = ServerError::SourceBehind {
+                    wallet_height: 10,
+                    source_height: 9,
+                };
+                assert!(behind.recommend_same_server());
+                assert_eq!(
+                    behind.recovery_recommendation(),
+                    SyncRecoveryObservables::MaybeRecoverableServer
+                );
             }
         }
 
