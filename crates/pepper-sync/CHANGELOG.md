@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 
 ### Fixed
+- The start of a sync run compares block hashes when the tip of the source is at or below the wallet
+  height. A source that is behind on the wallet's chain removes no wallet data: the run requests the
+  tip again after 1, 2, 4 and 8 seconds, then fails with the new `error::ServerError::SourceBehind`.
+  Before, a lower height removed the wallet blocks above it with no comparison.
+- A tip block that was replaced at the same height between two runs is removed with its transactions.
+  Before, the wallet kept the transactions of the replaced block.
+- A sync run reacts to a rollback of the source. When a source reports a tip at or below the wallet
+  height with a different block hash than the wallet block at that height, the run removes the wallet
+  data and the scan ranges above that block, verifies the 10 blocks below it, and starts a new scanner
+  and fetcher. Before, the run failed on its next request for a block that the source no longer had, and
+  the next run removed the blocks above the height of the source without a comparison of the hashes.
+- `SyncEvent::TipMoved` is announced for a block whose mempool stream closed before the source reported
+  the block as its tip. The tip was requested one time after the stream closed. It is now requested again
+  after 1, 2, 4 and 8 seconds while it is unchanged.
 - The mempool monitor waits longer after each failure in sequence, from 1 second up to 60 seconds, and
   each wait has a random part. It waited a constant 3 seconds after a failed stream request and did not
   wait after a stream that failed.
@@ -19,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   truncation there and was cleared with a truncation error instead.
 
 ### Added
+- BREAKING: `error::ServerError::SourceBehind` variant.
 - `engine` module: re-export of `ekdromos_common::engine`, the sealed traits that hold the
   operations only the sync engine performs on the wallet data.
 - `wallet::OutputId`, `keys::KeyId` and `keys::transparent::TransparentAddressId`: unversioned

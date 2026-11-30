@@ -46,9 +46,6 @@ async fn simple_sync() {
     );
 }
 
-#[ignore = "wallet bug: a reorg that replaces blocks without raising the tip goes undetected, \
-            so the reorged-out receipt keeps its 100_000_000 balance (one more block makes sync \
-            detect it)"]
 #[tokio::test]
 async fn reorg_receipt_sync_generic() {
     let net = support::launch().await;

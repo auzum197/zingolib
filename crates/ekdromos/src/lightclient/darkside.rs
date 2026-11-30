@@ -20,14 +20,17 @@
 //! (blocked on pepper-sync's subtractive `darkside_test` feature,
 //! zingolabs/zingolib#2447).
 
+use std::time::Duration;
+
 use ekdromos_common::status::ConfirmationStatus;
+use pepper_sync::SyncEvent;
 use zcash_protocol::PoolType;
 use zcash_protocol::ShieldedPool;
 use zcash_protocol::consensus::BlockHeight;
 
 use crate::check_client_balances;
 use crate::testutils::lightclient::{from_inputs, get_base_address};
-use crate::testutils::mock_indexer::{MockNet, faucet_funding_transaction};
+use crate::testutils::mock_indexer::{Fault, MockNet, Rpc, faucet_funding_transaction};
 
 const FUNDING: u64 = 100_000_000;
 
@@ -70,6 +73,94 @@ async fn reorg_removes_receipt() {
     }
     wallet.sync_and_await().await.unwrap();
     check_client_balances!(wallet, i: 0 o: 0 s: 0 t: 0);
+}
+
+/// The tip call of the indexer is two blocks behind the wallet when a run starts, on the same chain, and has
+/// a new block a moment later. The run must wait for it, keep the receipt, and end at the new tip.
+#[tokio::test]
+async fn indexer_behind_the_wallet_at_the_start_of_a_run_keeps_receipt() {
+    let mut net = MockNet::launch().await;
+    let mut wallet = net
+        .client(crate::testutils::vectors::seeds::HOSPITAL_MUSEUM_SEED)
+        .await;
+    let address = get_base_address(&wallet, PoolType::Shielded(ShieldedPool::Orchard)).await;
+    let funding = faucet_funding_transaction(vec![(address.as_str(), FUNDING, None)]).await;
+    {
+        let mut chain = net.chain.write().await;
+        chain.mine_empty_blocks(2);
+        chain.mine_block(vec![funding]);
+        chain.mine_empty_blocks(1);
+    }
+    wallet.sync_and_await().await.unwrap();
+    check_client_balances!(wallet, i: FUNDING o: 0 s: 0 t: 0);
+
+    net.chain.write().await.latest_block_lag = 2;
+    let mut events = wallet.subscribe_sync_events();
+    let chain = net.chain.clone();
+    let catch_up = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut chain = chain.write().await;
+        chain.latest_block_lag = 0;
+        chain.mine_empty_blocks(1);
+    });
+
+    let sync_result = wallet.sync_and_await().await.unwrap();
+    catch_up.await.unwrap();
+
+    assert_eq!(sync_result.sync_end_height, BlockHeight::from_u32(5));
+    check_client_balances!(wallet, i: FUNDING o: 0 s: 0 t: 0);
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event.event, SyncEvent::Reorg { .. }),
+            "the wallet removed blocks of its own chain"
+        );
+    }
+}
+
+/// The indexer rolls back below the wallet height while a sync run is in work, onto a branch that never re-mines
+/// the funding receipt and is shorter than the wallet's chain. The run in work must drop its scan tasks, which
+/// are for blocks that the indexer no longer has, and end at the tip of the new branch without the receipt.
+#[tokio::test]
+async fn rollback_during_a_sync_run_removes_receipt() {
+    let mut net = MockNet::launch().await;
+    let mut wallet = net
+        .client(crate::testutils::vectors::seeds::HOSPITAL_MUSEUM_SEED)
+        .await;
+    let address = get_base_address(&wallet, PoolType::Shielded(ShieldedPool::Orchard)).await;
+    fund_at_height_three(&net, &address).await;
+    wallet.sync_and_await().await.unwrap();
+    check_client_balances!(wallet, i: FUNDING o: 0 s: 0 t: 0);
+
+    {
+        let mut chain = net.chain.write().await;
+        chain.mine_empty_blocks(3);
+        chain
+            .faults
+            .inject(Rpc::BlockRange, Fault::Delay(Duration::from_secs(3)));
+    }
+    let mut events = wallet.subscribe_sync_events();
+    wallet.sync().await.unwrap();
+    while net.chain.read().await.faults.pending(Rpc::BlockRange) > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let mut chain = net.chain.write().await;
+        chain.reorg_to(2);
+        chain.mine_empty_blocks(2);
+    }
+    let sync_result = tokio::time::timeout(Duration::from_secs(2), wallet.await_sync())
+        .await
+        .expect("the run ends after the rollback")
+        .unwrap();
+
+    assert_eq!(sync_result.sync_end_height, BlockHeight::from_u32(4));
+    check_client_balances!(wallet, i: 0 o: 0 s: 0 t: 0);
+    let mut reorg_announced = false;
+    while let Ok(event) = events.try_recv() {
+        reorg_announced |= matches!(event.event, SyncEvent::Reorg { .. });
+    }
+    assert!(reorg_announced);
 }
 
 /// A reorg that re-mines the funding transaction at a different

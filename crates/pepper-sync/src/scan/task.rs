@@ -147,6 +147,11 @@ where
             .map(|joined| joined.expect("scan task panicked"))
     }
 
+    /// Stops the batcher and the workers at once. Their scan tasks in work are dropped.
+    pub(crate) async fn terminate(mut self) {
+        self.tasks.shutdown().await;
+    }
+
     /// Closes the batcher's and workers' task channels and joins them as they exit.
     pub(crate) async fn shutdown(mut self) -> Result<(), ServerError> {
         tracing::debug!("Shutting down scanner");
