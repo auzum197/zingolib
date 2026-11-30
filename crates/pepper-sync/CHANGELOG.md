@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SyncEvent::TipMoved` is announced for a block whose mempool stream closed before the source reported
   the block as its tip. The tip was requested one time after the stream closed. It is now requested again
   after 1, 2, 4 and 8 seconds while it is unchanged.
+- The mempool monitor waits longer after each failure in sequence, from 1 second up to 60 seconds, and
+  each wait has a random part. It waited a constant 3 seconds after a failed stream request and did not
+  wait after a stream that failed.
 - A hash discontinuity more than `MAX_REORG_ALLOWANCE` blocks below the chain height the wallet's
   state was formed against clears the wallet with the chain error. The depth was measured from the
   wallet's highest scanned block, so a wallet stopped between the batches of a task attempted a

@@ -48,6 +48,9 @@ futures.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
 
+# Randomness
+rand.workspace = true
+
 # Client
 
 # Logging
