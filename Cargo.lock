@@ -5688,6 +5688,7 @@ version = "5.4.0"
 source = "git+https://github.com/auzum197/zakura-common?rev=4f12e5b66fafb58a5c09a1191198d86f9946631f#4f12e5b66fafb58a5c09a1191198d86f9946631f"
 dependencies = [
  "aes",
+ "base64",
  "blake2b_simd",
  "corez",
  "fpe",

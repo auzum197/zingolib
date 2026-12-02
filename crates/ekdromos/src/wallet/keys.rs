@@ -14,6 +14,7 @@ use zcash_transparent::keys::NonHardenedChildIndex;
 use zip32::DiversifierIndex;
 
 use super::{LightWallet, error::KeyError};
+use crate::address_signature::{AddressSigner, SignError};
 
 /// Re-exported from `ekdromos_common::keys`.
 pub mod unified {
@@ -177,6 +178,15 @@ impl LightWallet {
         self.mark_dirty();
 
         Ok(refund_addresses)
+    }
+
+    /// Returns a signer for `address`, with the keys of the account that derives it in the
+    /// external or the internal scope.
+    pub fn address_signer(&self, address: &orchard::Address) -> Result<AddressSigner, SignError> {
+        self.unified_key_store
+            .values()
+            .find_map(|keys| AddressSigner::new(self.chain_type, keys, *address).ok())
+            .ok_or(SignError::AddressNotFromKeys)
     }
 
     /// Returns a [`crate::wallet::keys::WalletAddressRef`] if the `encoded_address` is in the wallet's address lists.

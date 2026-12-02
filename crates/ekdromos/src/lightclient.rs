@@ -22,6 +22,7 @@ use pepper_sync::{
 };
 
 use crate::{
+    address_signature::{ReceiveAuthoritySignature, SignError, SpendAuthoritySignature},
     config::{Birthday, ChainType, WalletConfig},
     wallet::{
         LightWallet,
@@ -399,6 +400,33 @@ impl LightClient {
             .generate_transparent_address(account_id, enforce_no_gap)
     }
 
+    /// Signs `message` for `address` with its spend authorizing key. See
+    /// [`crate::address_signature`] for what the signature proves.
+    ///
+    /// The wallet lock is released before the proof is built.
+    pub async fn sign_spend_authority(
+        &self,
+        address: &orchard::Address,
+        message: &[u8],
+    ) -> Result<SpendAuthoritySignature, SignError> {
+        let signer = self.wallet().read().await.address_signer(address)?;
+        let message = message.to_vec();
+        tokio::task::spawn_blocking(move || signer.sign_spend_authority(&message, rand::rng()))
+            .await
+            .expect("task panicked")
+    }
+
+    /// Signs `message` for `address` with its incoming viewing key. See
+    /// [`crate::address_signature`] for what the signature proves.
+    pub async fn sign_receive_authority(
+        &self,
+        address: &orchard::Address,
+        message: &[u8],
+    ) -> Result<ReceiveAuthoritySignature, SignError> {
+        let signer = self.wallet().read().await.address_signer(address)?;
+        signer.sign_receive_authority(message, rand::rng())
+    }
+
     /// Returns the wallet's unified addresses and their derivation identifiers.
     pub async fn unified_addresses(&self) -> BTreeMap<UnifiedAddressId, UnifiedAddress> {
         self.wallet().read().await.unified_addresses().clone()
@@ -504,6 +532,9 @@ mod tests {
     use crate::config::REGTEST_NETWORK;
     use crate::testutils::vectors::seeds::CHIMNEY_BETTER_SEED;
     use crate::{
+        address_signature::{
+            SignError, orchard_receiver, verify_receive_authority, verify_spend_authority,
+        },
         config::{Birthday, ChainType, DEFAULT_INDEXER_URI, WalletConfig},
         lightclient::{
             Encryption, LightClient, Unlock,
@@ -556,6 +587,55 @@ mod tests {
             .await
             .unwrap();
         lc.flush().await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn address_signatures() {
+        let chain_type = ChainType::Regtest(REGTEST_NETWORK);
+        let lc = LightClient::create(
+            MemoryStore::default(),
+            chain_type,
+            DEFAULT_INDEXER_URI.parse().unwrap(),
+            WalletConfig::MnemonicPhrase {
+                mnemonic_phrase: CHIMNEY_BETTER_SEED.to_string(),
+                no_of_accounts: 1.try_into().unwrap(),
+                birthday: Birthday::Height(1),
+                wallet_settings: default_test_wallet_settings(),
+            },
+            Encryption::None,
+        )
+        .await
+        .unwrap();
+        let unified_addresses = lc.unified_addresses().await;
+        let encoded = unified_addresses
+            .values()
+            .next()
+            .unwrap()
+            .encode(&chain_type);
+        let address = orchard_receiver(chain_type, &encoded).unwrap();
+
+        let spend = lc.sign_spend_authority(&address, b"message").await.unwrap();
+        assert_eq!(
+            verify_spend_authority(chain_type, &address, b"message", &spend),
+            Ok(())
+        );
+        let receive = lc
+            .sign_receive_authority(&address, b"message")
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_receive_authority(chain_type, &address, b"message", &receive),
+            Ok(())
+        );
+
+        let foreign = orchard::keys::FullViewingKey::from(
+            &orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap(),
+        )
+        .address_at(0u32, zip32::Scope::External);
+        assert_eq!(
+            lc.sign_receive_authority(&foreign, b"message").await,
+            Err(SignError::AddressNotFromKeys)
+        );
     }
 
     #[tokio::test]
