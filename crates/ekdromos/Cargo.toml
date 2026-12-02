@@ -67,7 +67,7 @@ zcash_proofs = { workspace = true, features = ["download-params", "local-prover"
 zcash_protocol = { workspace = true }
 zcash_transparent = { workspace = true }
 lightwallet-grpc-client = { workspace = true }
-ekdromos-common = { workspace = true }
+ekdromos-common = { workspace = true, features = ["address-signatures"] }
 ekdromos-persistence = { workspace = true }
 zip32.workspace = true
 zeroize = { workspace = true }

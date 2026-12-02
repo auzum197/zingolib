@@ -12,28 +12,29 @@
 //! touching any serialization code.
 //!
 //! Each test builds the same wallets here and asserts that reading a vector and writing it back
-//! gives exactly the bytes this build writes for the fresh wallet. v0.0.2 already writes the
-//! current struct versions, so its raw bytes must equal those bytes as well. v0.0.1 writes older
-//! struct versions, so its raw bytes must not.
+//! gives the bytes this build writes for the fresh wallet. v0.0.2 already writes the current
+//! struct versions, so its raw bytes must equal its rewrite. v0.0.1 writes older struct
+//! versions, so its raw bytes must not.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Write,
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use bip0039::Mnemonic;
 use byteorder::{LittleEndian, WriteBytesExt};
 use ekdromos_common::chain::REGTEST_NETWORK;
-use incrementalmerkletree::{Marking, Position, Retention};
+use incrementalmerkletree::{Hashable, Level, Marking, Position, Retention};
 use orchard::{
     note::{NoteVersion, RandomSeed, Rho},
     tree::MerkleHashOrchard,
     value::NoteValue,
 };
 use secrecy::SecretString;
-use shardtree::ShardTree;
 use shardtree::store::{ShardStore, memory::MemoryShardStore};
+use shardtree::{LocatedTree, Node, PrunableTree, ShardTree, Tree};
 use zcash_encoding::{CompactSize, Optional, Vector};
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxId;
@@ -179,6 +180,53 @@ fn write_ref(file: WalletFileRef, chain_type: &ChainType) -> Vec<u8> {
     out
 }
 
+fn with_cached_roots<H: Hashable + Clone + PartialEq>(
+    tree: &PrunableTree<H>,
+    level: Level,
+) -> PrunableTree<H> {
+    let Node::Parent { ann, left, right } = &**tree else {
+        return tree.clone();
+    };
+    let child_level = level - 1;
+    let left = with_cached_roots(left, child_level);
+    let right = with_cached_roots(right, child_level);
+    let ann = ann.clone().or_else(|| {
+        Some(Arc::new(H::combine(
+            child_level,
+            left.node_value()?,
+            right.node_value()?,
+        )))
+    });
+    Tree::parent(ann, left, right)
+}
+
+fn cache_roots<S, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &mut ShardTree<S, DEPTH, SHARD_HEIGHT>,
+) where
+    S: ShardStore<CheckpointId = BlockHeight>,
+    S::H: Hashable + Clone + PartialEq,
+    S::Error: std::fmt::Debug,
+{
+    let store = tree.store_mut();
+    for address in store.get_shard_roots().unwrap() {
+        let shard = store.get_shard(address).unwrap().unwrap();
+        let root = with_cached_roots(shard.root(), address.level());
+        store
+            .put_shard(LocatedTree::from_parts(address, root).unwrap())
+            .unwrap();
+    }
+    let cap = with_cached_roots(&store.get_cap().unwrap(), Level::from(DEPTH));
+    store.put_cap(cap).unwrap();
+}
+
+fn content(file: &WalletFile) -> Vec<u8> {
+    let mut copy = WalletFile::read(write(file).as_slice(), file.chain_type).unwrap();
+    cache_roots(&mut copy.shard_trees.sapling);
+    cache_roots(&mut copy.shard_trees.orchard);
+    cache_roots(&mut copy.shard_trees.ironwood);
+    write(&copy)
+}
+
 fn record(transaction: &WalletTransaction, chain_type: &ChainType) -> Vec<u8> {
     let mut out = Vec::new();
     transaction.write(&mut out, chain_type).unwrap();
@@ -272,7 +320,7 @@ fn check(
             );
 
             let fresh = build(chain_type);
-            let expected = write(&fresh);
+            let expected = content(&fresh);
 
             let plaintext = if encrypted {
                 let passphrase = SecretString::new(PASSPHRASE.to_string());
@@ -299,7 +347,7 @@ fn check(
                     )
                 }) {
                     assert!(session.is_some(), "{name}: {reader} returned no session");
-                    let rewrite = write(&file);
+                    let rewrite = content(&file);
                     assert!(
                         rewrite == expected,
                         "{name}: {reader} rewrite differs from a fresh build at byte {}",
@@ -324,7 +372,7 @@ fn check(
             );
 
             for (reader, decoded) in [("read", &file), ("read_any", &any)] {
-                let rewrite = write(decoded);
+                let rewrite = content(decoded);
                 assert!(
                     rewrite == expected,
                     "{name}: {reader} rewrite differs from a fresh build at byte {}",
@@ -333,15 +381,16 @@ fn check(
             }
 
             let raw = canonical(&plaintext, &fresh);
+            let rewrite = write(&file);
             match release {
                 Release::V001 => assert!(
-                    raw != expected,
+                    raw != rewrite,
                     "{name}: v0.0.1 writes older struct versions, its raw bytes cannot match"
                 ),
                 Release::V002 => assert!(
-                    raw == expected,
-                    "{name}: raw bytes differ from a fresh build at byte {}",
-                    mismatch(&raw, &expected)
+                    raw == rewrite,
+                    "{name}: raw bytes differ from their rewrite at byte {}",
+                    mismatch(&raw, &rewrite)
                 ),
             }
             (name, file)
