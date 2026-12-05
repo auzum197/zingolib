@@ -5,6 +5,8 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "address-signatures")]
+pub mod address_signature;
 pub mod chain;
 pub mod config;
 pub mod engine;

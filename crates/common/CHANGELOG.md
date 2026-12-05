@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `address_signature`, behind the `address-signatures` feature: off-chain signatures that bind a
+  message to an Orchard address, with spend authority or receive authority. `AddressSigner`
+  signs with the keys of a `UnifiedKeyStore`. `verify_spend_authority` and
+  `verify_receive_authority` need no keys.
 - `wallet`: the wallet state a sync engine produces and the wallet file stores, moved from
   `pepper_sync::wallet`: `ScanTarget`, `TreeBounds`, `OutputId`, `NullifierMap`, `WalletBlock`,
   `WalletTransaction`, `TransparentCoin`, `WalletNote`, `OutgoingNote` and their pool aliases, the
@@ -43,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The zakura-common crates are at 5.4.0, and `shardtree` is the package `zcashlabs-shardtree`
+  0.7.2. Parent nodes of a shard tree now store their root more frequently, so wallet files are
+  larger. The file layout is the same.
 - `chain::ChainType::Regtest` holds a `zcash_protocol::local_consensus::LocalNetwork`. It held
   an `ActivationHeights` of `ekdromos-common-components`, and that crate is removed.
 

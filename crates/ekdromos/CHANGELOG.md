@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 
 ### Added
+- `address_signature`, re-exported from `ekdromos_common`: Orchard address signatures.
+  `wallet::LightWallet::address_signer`, `lightclient::LightClient::sign_spend_authority` and
+  `lightclient::LightClient::sign_receive_authority` sign with the wallet keys.
 - `wallet::disk::WalletFile` and `wallet::disk::WalletFileRef`: the decoded contents of a wallet
   file with public fields, and the borrowed view a wallet is written from. `LightWallet::read`
   and `LightWallet::write` go through them, so the file layout no longer touches wallet internals.
